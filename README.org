@@ -29,6 +29,8 @@
 
 Elisp port of clojure.core.async.
 
+The name ~casync~ contracts ~core.async~ into a short Emacs Lisp package prefix.
+
 * Install
 Sample install code using [[https://github.com/conao3/leaf.el][leaf.el]].
 
