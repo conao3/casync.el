@@ -145,6 +145,26 @@ expands correctly, and with a fresh scheduler state."
       (cancel-timer timer)
       (casync-close! timeout))))
 
+(casync-deftest-thunk casync-channel/match-before-quit-delivers-take :equal '(t :sent)
+  (let ((ch (casync-chan))
+        (sent nil))
+    (casync--dispatch (lambda ()
+                        (setq sent (casync-offer! ch :sent))
+                        (signal 'quit nil)))
+    (let ((value (condition-case nil (casync-<!! ch) (quit :quit))))
+      (casync--run-pending)
+      (list sent value))))
+
+(casync-deftest-thunk casync-channel/match-before-quit-confirms-put :equal '(t :sent)
+  (let ((ch (casync-chan))
+        (value nil))
+    (casync--dispatch (lambda ()
+                        (setq value (casync-poll! ch))
+                        (signal 'quit nil)))
+    (let ((sent (condition-case nil (casync->!! ch :sent) (quit :quit))))
+      (casync--run-pending)
+      (list sent value))))
+
 (casync-deftest-thunk casync-channel/deadlock-unregisters-single-operations :equal '(nil nil)
   (let ((ch (casync-chan)))
     (ignore-errors (casync-<!! ch))
@@ -600,6 +620,15 @@ expands correctly, and with a fresh scheduler state."
          (results (list (casync-<!! failed) (casync-<!! exited))))
     (casync--pump (lambda () (= (length errors) 2)) 1)
     (append results (list (length errors) casync--external-pending))))
+
+(casync-deftest-thunk casync-thread/exit-without-result-rejects-printed-output
+    :equal '(nil error 0)
+  (let* ((failure nil)
+         (casync-error-handler (lambda (err) (setq failure err)))
+         (ch (casync-thread (prin1 :noise) (kill-emacs 0)))
+         (value (casync-<!! ch)))
+    (casync--pump (lambda () failure) 1)
+    (list value (car failure) casync--external-pending)))
 
 (casync-deftest-thunk casync-thread/close-cancels-only-its-worker :equal '(42 0 t)
   (let ((existing (process-list))

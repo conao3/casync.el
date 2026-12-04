@@ -247,18 +247,25 @@ Signal an error on timeout or when no progress can be made."
 (defconst casync--max-queue-size 1024
   "Maximum number of pending puts or takes a channel may hold.")
 
-(defun casync--make-handler (flag fn blockable)
-  "Return a handler sharing commit cell FLAG, callback FN, blockable BLOCKABLE."
-  (list 'casync--handler :flag flag :fn fn :blockable blockable))
+(defun casync--make-handler (flag fn blockable &optional inline)
+  "Return a handler with commit cell FLAG and callback FN.
+BLOCKABLE permits parking.  INLINE records a blocking result without dispatch."
+  (list 'casync--handler :flag flag :fn fn :blockable blockable :inline inline))
 
 (defun casync--handler-active-p (handler)
   "Return non-nil when HANDLER has not yet committed."
   (car (casync--get handler :flag)))
 
 (defun casync--handler-commit (handler)
-  "Mark HANDLER committed and return its callback function."
-  (setcar (casync--get handler :flag) nil)
-  (casync--get handler :fn))
+  "Mark HANDLER committed."
+  (setcar (casync--get handler :flag) nil))
+
+(defun casync--notify (handler value)
+  "Deliver VALUE to the committed HANDLER."
+  (let ((fn (casync--get handler :fn)))
+    (if (casync--get handler :inline)
+        (funcall fn value)
+      (casync--dispatch (lambda () (funcall fn value))))))
 
 (defun casync--handler-blockable (handler)
   "Return non-nil when HANDLER may park."
@@ -337,9 +344,8 @@ HANDLER-OF extracts its handler.  Skip handlers sharing EXCLUDE's flag."
                 (casync--get ch :takes))
       (let ((taker (casync--channel-poll-active-take ch)))
         (when taker
-          (let ((take-cb (casync--handler-commit taker))
-                (val (casync-buffer-remove! buf)))
-            (casync--dispatch (lambda () (funcall take-cb val)))))))))
+          (casync--handler-commit taker)
+          (casync--notify taker (casync-buffer-remove! buf)))))))
 
 (defun casync--channel-fill-buffer-from-puts (ch)
   "Move pending puts of CH into its buffer while room remains."
@@ -349,9 +355,9 @@ HANDLER-OF extracts its handler.  Skip handlers sharing EXCLUDE's flag."
                 (casync--get ch :puts))
       (let ((put (casync--channel-poll-active-put ch)))
         (when put
-          (let ((put-cb (casync--handler-commit (cdr put))))
-            (casync-buffer-add! buf (car put))
-            (casync--dispatch (lambda () (funcall put-cb t)))))))))
+          (casync--handler-commit (cdr put))
+          (casync-buffer-add! buf (car put))
+          (casync--notify (cdr put) t))))))
 
 (defun casync--channel-take! (ch handler enqueue)
   "Attempt a take on CH for HANDLER.
@@ -369,10 +375,10 @@ When ENQUEUE is non-nil and the take cannot complete, park HANDLER."
         (let ((put (casync--channel-poll-active-put ch (casync--get handler :flag))))
           (cond
            (put
-            (let ((put-cb (casync--handler-commit (cdr put))))
-              (casync--handler-commit handler)
-              (casync--dispatch (lambda () (funcall put-cb t)))
-              (casync--box (car put))))
+            (casync--handler-commit (cdr put))
+            (casync--handler-commit handler)
+            (casync--notify (cdr put) t)
+            (casync--box (car put)))
            ((casync--get ch :closed)
             (casync--handler-commit handler)
             (casync--box nil))
@@ -411,10 +417,10 @@ When ENQUEUE is non-nil and the put cannot complete, park HANDLER."
           (let ((taker (casync--channel-poll-active-take ch (casync--get handler :flag))))
             (cond
              (taker
-              (let ((take-cb (casync--handler-commit taker)))
-                (casync--handler-commit handler)
-                (casync--dispatch (lambda () (funcall take-cb val)))
-                (casync--box t)))
+              (casync--handler-commit taker)
+              (casync--handler-commit handler)
+              (casync--notify taker val)
+              (casync--box t))
              (enqueue
               (when (casync--handler-blockable handler)
                 (casync--set ch :puts
@@ -476,10 +482,9 @@ Closing a worker or timeout channel also stops that operation.  Return nil."
     (let ((buf (casync--get ch :buf))
           (taker nil))
       (while (setq taker (casync--channel-poll-active-take ch))
-        (let ((take-cb (casync--handler-commit taker))
-              (val (when (and buf (> (casync-buffer-count buf) 0))
-                     (casync-buffer-remove! buf))))
-          (casync--dispatch (lambda () (funcall take-cb val)))))
+        (casync--handler-commit taker)
+        (casync--notify taker (when (and buf (> (casync-buffer-count buf) 0))
+                               (casync-buffer-remove! buf))))
       (when buf (casync-buffer-close! buf)))
     (let ((on-close (casync--get ch :on-close)))
       (when on-close
@@ -628,9 +633,11 @@ RESULT-CH receives IT's final result.  Inject FAILURE at the park if non-nil."
 (defun casync--alts (ops opts fret &optional flag)
   "Try OPS, calling FRET with (VALUE PORT) when one completes.
 OPTS may include `:default VALUE' and `:priority t'.
-FLAG is the optional shared commit cell for cancellation by the caller."
+FLAG is the blocking caller's shared commit cell for cancellation.
+With FLAG, record the result at commit time."
   (let* ((has-default (plist-member opts :default))
          (return-op (plist-get opts :casync-return-op))
+         (inline flag)
          (flag (or flag (list t)))
          (order (if (plist-get opts :priority) ops (casync--shuffle ops)))
          (submitted nil))
@@ -641,38 +648,47 @@ FLAG is the optional shared commit cell for cancellation by the caller."
               (let* ((takep (casync-channel-p op))
                      (ch (if takep op (car-safe op)))
                      (finish (lambda (value)
-                               (casync--unregister-alts ops flag)
+                               (unless inline (casync--unregister-alts ops flag))
                                (funcall fret (if return-op
                                                  (list value ch op)
                                                (list value ch)))))
-                     (handler (casync--make-handler flag finish (not has-default))))
+                     (handler (casync--make-handler flag finish (not has-default) inline)))
                 (unless (casync-channel-p ch)
                   (error "Invalid alt operation: %S" op))
                 (let ((box (if takep
                                (casync--channel-take! ch handler t)
                              (casync--channel-put! ch (cadr op) handler t))))
                   (when box
-                    (casync--dispatch (lambda () (funcall finish (casync--unbox box))))
+                    (casync--notify handler (casync--unbox box))
                     (throw 'casync--alts-done nil)))))
             (when has-default
               (setcar flag nil)
-              (casync--dispatch
-               (lambda () (funcall fret (list (plist-get opts :default) :default))))))
+              (let ((result (list (plist-get opts :default) :default)))
+                (if inline
+                    (funcall fret result)
+                  (casync--dispatch (lambda () (funcall fret result)))))))
           (setq submitted t))
       (unless submitted (casync--unregister-alts ops flag)))))
 
 (defun casync-alts!! (ops &rest opts)
   "Try alt operations OPS with OPTS, pumping until one completes.
-Return (VALUE PORT).  An interrupted wait removes its pending operations."
+Return (VALUE PORT).  An interrupted wait removes its pending operations.
+If the interruption happens after a match, return the committed result."
   (casync--check-blocking)
   (let ((got nil)
         (result nil)
         (flag (list t)))
     (unwind-protect
-        (progn
-          (casync--alts ops opts (lambda (r) (setq result r got t)) flag)
-          (casync--pump (lambda () got))
-          result)
+        (condition-case err
+            (progn
+              (casync--alts ops opts
+                            (lambda (r)
+                              (setq result r)
+                              (casync--dispatch (lambda () (setq got t))))
+                            flag)
+              (casync--pump (lambda () got))
+              result)
+          (quit (if result result (signal (car err) (cdr err)))))
       (let ((inhibit-quit t))
         (casync--unregister-alts ops flag)))))
 
@@ -1030,8 +1046,11 @@ BUFFER is passed to `casync-chan'."
   "Run FN in a child Emacs process and return a channel with its result."
   (let* ((ch (casync-chan 1))
          (result nil)
-         (received nil)
-         (proc (async-start fn (lambda (value) (setq result value received t))))
+         ;; The async sentinel reads the last expression from the child.
+         ;; Validate the wrapper so a log message cannot become the result.
+         (proc (async-start
+                `(lambda () (cons 'casync--worker-result (funcall ',fn)))
+                (lambda (value) (setq result value))))
          (buffer (process-buffer proc))
          (sentinel (process-sentinel proc)))
     (cl-incf casync--external-pending)
@@ -1053,8 +1072,9 @@ BUFFER is passed to `casync-chan'."
                                   (zerop (process-exit-status child)))
                        (error "Casync worker %s" (string-trim event)))
                      (funcall sentinel child event)
-                     (unless received (error "Casync worker returned no result"))
-                     (when result (casync-offer! ch result)))
+                     (unless (eq (car-safe result) 'casync--worker-result)
+                       (error "Casync worker returned no result"))
+                     (when (cdr result) (casync-offer! ch (cdr result))))
                  (error (setq failure err)))
              (casync-close! ch))
            (when failure

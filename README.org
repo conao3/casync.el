@@ -91,8 +91,9 @@ All public symbols carry the ~casync-~ prefix.
   lambda or an ~unwind-protect~ cleanup form.
 - ~casync-<!!~, ~casync->!!~, and ~casync-alts!!~ drive the scheduler and
   service Emacs process filters and sentinels while waiting. Call them at
-  top level. ~C-g~ removes the interrupted wait from its channels. Use
-  ~casync-go~ or callbacks to keep accepting commands during a wait.
+  top level. ~C-g~ removes an interrupted wait from its channels.
+  If the operation has already matched, the wait returns its result.
+  Use ~casync-go~ or callbacks to keep accepting commands during a wait.
 - ~casync-thread~ runs a self-contained body in a child Emacs process. The
   body cannot share channels, closures, or dynamic bindings with the parent
   and must return a single serializable value. Worker failures close the
