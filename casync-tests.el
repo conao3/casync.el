@@ -110,6 +110,58 @@ expands correctly, and with a fresh scheduler state."
      t)))
 
 
+(casync-deftest-thunk casync-scheduler/yields-between-batches :equal '(1 2 t)
+  (let ((casync--drain-budget 0)
+        (count 0))
+    (dotimes (_ 2) (casync--dispatch (lambda () (cl-incf count))))
+    (casync--run-pending)
+    (let ((first count))
+      (casync--pump (lambda () (= count 2)))
+      (list first count (null casync--timer)))))
+
+(casync-deftest-thunk casync-scheduler/quit-keeps-other-work :eq t
+  (let ((ran nil))
+    (casync--dispatch (lambda () (signal 'quit nil)))
+    (casync--dispatch (lambda () (setq ran t)))
+    (condition-case nil (casync--run-pending) (quit nil))
+    (and casync--timer
+         (progn (casync--pump (lambda () ran))
+                (null casync--timer)))))
+
+(casync-deftest-thunk casync-channel/quit-unregisters-alts
+    :equal '(t nil nil :kept nil)
+  (let* ((in (casync-chan 1))
+         (out (casync-chan))
+         (timeout (casync-timeout 10000))
+         (timer (run-at-time 0.02 nil (lambda () (signal 'quit nil)))))
+    (unwind-protect
+        (let ((quit-seen
+               (condition-case nil
+                   (casync-alts!! (list in (list out :abandoned)) :priority t)
+                 (quit t))))
+          (list quit-seen (casync--get in :takes) (casync--get out :puts)
+                (progn (casync-offer! in :kept) (casync-poll! in))
+                (casync-poll! out)))
+      (cancel-timer timer)
+      (casync-close! timeout))))
+
+(casync-deftest-thunk casync-channel/deadlock-unregisters-single-operations :equal '(nil nil)
+  (let ((ch (casync-chan)))
+    (ignore-errors (casync-<!! ch))
+    (ignore-errors (casync->!! ch :abandoned))
+    (list (casync--get ch :takes) (casync--get ch :puts))))
+
+(casync-deftest-thunk casync-alts/same-channel-cannot-match-itself :equal '(:external nil)
+  (let ((ch (casync-chan)))
+    (casync--dispatch (lambda () (casync-put! ch :external #'ignore)))
+    (let ((winner (casync-alts!! (list ch (list ch :self)) :priority t)))
+      (list (car winner) (casync--get ch :puts)))))
+
+(casync-deftest-thunk casync-alts/invalid-later-operation-clears-earlier-take :eq nil
+  (let ((ch (casync-chan)))
+    (ignore-errors (casync-alts!! (list ch (list ch nil)) :priority t))
+    (casync--get ch :takes)))
+
 (cort-deftest casync-channel/buffered-put-take
   '((:= (casync-test-fresh
          (let ((c (casync-chan 1)))
@@ -492,6 +544,76 @@ expands correctly, and with a fresh scheduler state."
 
 (casync-deftest-thunk casync-thread/in-go := 30
   (casync-<!! (casync-go (+ 10 (casync-<! (casync-thread (* 4 5)))))))
+
+(casync-deftest-thunk casync-process/sentinel-can-complete-blocking-take :eq :done
+  (let* ((ch (casync-chan 1))
+         (proc (make-process
+                :name "casync-external" :command '("sh" "-c" "sleep 0.05")
+                :noquery t
+                :sentinel (lambda (p _)
+                            (when (eq (process-status p) 'exit)
+                              (casync-offer! ch :done))))))
+    (unwind-protect (casync-<!! ch)
+      (delete-process proc))))
+
+(casync-deftest-thunk casync-go/park-error-reaches-body-handler :eq :caught
+  (let ((ch (casync-chan)))
+    (casync-<!!
+     (casync-go
+      (condition-case nil
+          (casync->! ch nil)
+        (error :caught))))))
+
+(casync-deftest-thunk casync-timeout/close-releases-timer :equal '(0 nil nil)
+  (casync-close! (casync-timeout 10000))
+  (list casync--external-pending casync--timeout-timer casync--timeouts))
+
+(casync-deftest-thunk casync-thread/failures-close-results :equal '(nil nil 2 0)
+  (let* ((errors nil)
+         (casync-error-handler (lambda (err) (push err errors)))
+         (failed (casync-thread (error "Child body failed")))
+         (exited (casync-thread (kill-emacs 3)))
+         (results (list (casync-<!! failed) (casync-<!! exited))))
+    (casync--pump (lambda () (= (length errors) 2)) 1)
+    (append results (list (length errors) casync--external-pending))))
+
+(casync-deftest-thunk casync-thread/close-cancels-only-its-worker :equal '(42 0 t)
+  (let ((existing (process-list))
+        (cancel (casync-thread (sleep-for 10) :late))
+        (keep (casync-thread 42)))
+    (casync-close! cancel)
+    (let ((result (casync-<!! keep)))
+      (list result casync--external-pending
+            (not (cl-some (lambda (p) (and (not (memq p existing))
+                                          (process-live-p p)))
+                          (process-list)))))))
+
+(casync-deftest-thunk casync-pipeline-async/respects-parallelism :equal '(2 (1 2 3))
+  (let ((out (casync-chan))
+        (in (casync-to-chan! '(1 2 3)))
+        (started nil))
+    (casync-pipeline-async 2 out (lambda (value ch) (push (cons value ch) started)) in)
+    (casync--pump (lambda () (and started (null casync--run-queue))))
+    (let ((count (length started))
+          (first-jobs started))
+      (dolist (job first-jobs)
+        (casync-offer! (cdr job) (car job))
+        (casync-close! (cdr job)))
+      (let ((result (casync-into nil out)))
+        (casync--pump (lambda () (= (length started) 3)))
+        (unless (memq (car started) first-jobs)
+          (casync-offer! (cdar started) (caar started))
+          (casync-close! (cdar started)))
+        (list count (casync-<!! result))))))
+
+(casync-deftest-thunk casync-pipeline/map-error-drains-other-inputs :equal '((2) 1)
+  (let ((errors nil)
+        (out (casync-chan)))
+    (let ((casync-error-handler (lambda (err) (push err errors))))
+      (casync-pipeline
+       1 out (lambda (x) (if (= x 1) (error "Bad input") x))
+       (casync-to-chan! '(1 2)))
+      (list (casync-<!! (casync-into nil out)) (length errors)))))
 
 (casync-deftest-thunk casync-pipeline-async/inc :equal '(1 2 3 4 5)
   (let ((to (casync-chan)) (from (casync-to-chan! (number-sequence 0 4))))

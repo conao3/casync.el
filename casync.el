@@ -33,6 +33,7 @@
   (require 'generator)
   (require 'iter2))
 (require 'async)
+(require 'subr-x)
 
 (defgroup casync nil
   "Elisp port of clojure.core.async."
@@ -135,6 +136,12 @@ The argument is the error object as produced by `condition-case'.")
 (defvar casync--draining nil
   "Non-nil while `casync--run-pending' is draining the run queue.")
 
+(defvar casync--pumping nil
+  "Non-nil while a blocking operation is driving the scheduler.")
+
+(defconst casync--drain-budget 0.008
+  "Target maximum seconds spent in one scheduler batch.")
+
 (defvar casync--in-go nil
   "Non-nil while executing inside a go block body.")
 
@@ -164,10 +171,11 @@ The argument is the error object as produced by `condition-case'.")
       (unless casync--run-queue
         (setq casync--run-queue-tail nil)))))
 
-(defun casync--ensure-timer ()
-  "Schedule a drain of the run queue unless one is already pending."
-  (unless (or casync--draining casync--timer)
-    (setq casync--timer (run-at-time 0 nil #'casync--drain-timer))))
+(defun casync--ensure-timer (&optional delay)
+  "Schedule a drain of the run queue after DELAY seconds, if needed."
+  (when (and casync--run-queue
+             (not (or casync--draining casync--pumping casync--timer)))
+    (setq casync--timer (run-at-time (or delay 0) nil #'casync--drain-timer))))
 
 (defun casync--drain-timer ()
   "Timer callback that drains the run queue."
@@ -185,34 +193,56 @@ The argument is the error object as produced by `condition-case'.")
       (funcall thunk)
     (error (funcall casync-error-handler err))))
 
-(defun casync--run-pending ()
-  "Drain the run queue, running each pending thunk in order."
-  (let ((casync--draining t)
-        (thunk nil))
-    (while (setq thunk (casync--dequeue))
-      (casync--run-one thunk))))
+(defun casync--run-pending (&optional donep)
+  "Run pending thunks in order until the batch expires or DONEP succeeds."
+  (when casync--timer
+    (cancel-timer casync--timer)
+    (setq casync--timer nil))
+  (unwind-protect
+      (let ((casync--draining t)
+            (deadline (+ (float-time) casync--drain-budget))
+            (continue t)
+            (thunk nil))
+        (while (and continue (not (and donep (funcall donep)))
+                    (setq thunk (casync--dequeue)))
+          (casync--run-one thunk)
+          (setq continue (< (float-time) deadline))))
+    ;; A positive delay gives Emacs a chance to dispatch commands and redisplay.
+    (casync--ensure-timer 0.001)))
+
+(defun casync--check-blocking ()
+  "Reject blocking calls from a go block, scheduler callback or active pump."
+  (when (or casync--draining casync--in-go casync--pumping)
+    (error "Blocking operation called inside casync")))
 
 (defun casync--pump (donep &optional timeout)
   "Drive the scheduler until DONEP is non-nil.
 TIMEOUT, when non-nil, is the maximum number of seconds to wait.
-Signal an error when called from within the scheduler or a go block,
-when TIMEOUT elapses, or when no progress can be made."
-  (when casync--draining
-    (error "Blocking operation called inside scheduler"))
-  (when casync--in-go
-    (error "Blocking operation called inside go block"))
+Signal an error on timeout or when no progress can be made."
+  (casync--check-blocking)
   (let ((deadline (and timeout (+ (float-time) timeout))))
-    (catch 'casync--pump-done
-      (while t
-        (casync--run-pending)
-        (when (funcall donep)
-          (throw 'casync--pump-done t))
-        (when (and deadline (> (float-time) deadline))
-          (error "Pump timed out"))
-        (if (> casync--external-pending 0)
-            (accept-process-output nil 0.05)
-          (error "Deadlock: no pending work"))))))
-
+    (unwind-protect
+        (let ((casync--pumping t))
+          (while (not (funcall donep))
+            (casync--run-pending donep)
+            (unless (funcall donep)
+              (when (and deadline (>= (float-time) deadline))
+                (error "Pump timed out"))
+              (unless noninteractive (redisplay))
+              ;; Flush ready filters and sentinels, including those for
+              ;; processes that exited just before this iteration.
+              (accept-process-output nil 0)
+              (cond
+               ((or casync--run-queue (funcall donep)))
+               ((or (> casync--external-pending 0)
+                    (cl-some (lambda (proc)
+                               (memq (process-status proc) '(run open connect)))
+                             (process-list)))
+                (accept-process-output
+                 nil (if deadline (max 0 (min 0.05 (- deadline (float-time)))) 0.05)))
+               (t (error "Deadlock: no pending work")))))
+          t)
+      (casync--ensure-timer))))
 
 (defconst casync--max-queue-size 1024
   "Maximum number of pending puts or takes a channel may hold.")
@@ -271,29 +301,33 @@ fixed buffer of that size, or a buffer object."
   "Return the value wrapped in BOX."
   (cdr box))
 
-(defun casync--channel-poll-active-take (ch)
-  "Pop and return the first active pending taker of CH, or nil."
-  (let ((result nil)
-        (takes (casync--get ch :takes)))
-    (while (and (not result) takes)
-      (let ((handler (car takes)))
-        (setq takes (cdr takes))
-        (when (casync--handler-active-p handler)
-          (setq result handler))))
-    (casync--set ch :takes takes)
+(defun casync--channel-pop (ch key handler-of &optional exclude)
+  "Pop an active entry from CH under KEY.
+HANDLER-OF extracts its handler.  Skip handlers sharing EXCLUDE's flag."
+  (let* ((head (cons nil (casync--get ch key)))
+         (previous head)
+         (result nil))
+    (while (and (not result) (cdr previous))
+      (let* ((entry (cadr previous))
+             (handler (funcall handler-of entry)))
+        (cond
+         ((not (casync--handler-active-p handler))
+          (setcdr previous (cddr previous)))
+         ((and exclude (eq exclude (casync--get handler :flag)))
+          (setq previous (cdr previous)))
+         (t
+          (setq result entry)
+          (setcdr previous (cddr previous))))))
+    (casync--set ch key (cdr head))
     result))
 
-(defun casync--channel-poll-active-put (ch)
-  "Pop and return the first active pending put (VAL . HANDLER) of CH, or nil."
-  (let ((result nil)
-        (puts (casync--get ch :puts)))
-    (while (and (not result) puts)
-      (let ((put (car puts)))
-        (setq puts (cdr puts))
-        (when (casync--handler-active-p (cdr put))
-          (setq result put))))
-    (casync--set ch :puts puts)
-    result))
+(defun casync--channel-poll-active-take (ch &optional exclude)
+  "Pop the first active taker of CH whose flag differs from EXCLUDE."
+  (casync--channel-pop ch :takes #'identity exclude))
+
+(defun casync--channel-poll-active-put (ch &optional exclude)
+  "Pop the first active put of CH whose flag differs from EXCLUDE."
+  (casync--channel-pop ch :puts #'cdr exclude))
 
 (defun casync--channel-flush-buffer-to-takers (ch)
   "Deliver buffered values of CH to any waiting takers."
@@ -332,7 +366,7 @@ When ENQUEUE is non-nil and the take cannot complete, park HANDLER."
           (casync--channel-fill-buffer-from-puts ch)
           (casync--box val)))
        (t
-        (let ((put (casync--channel-poll-active-put ch)))
+        (let ((put (casync--channel-poll-active-put ch (casync--get handler :flag))))
           (cond
            (put
             (let ((put-cb (casync--handler-commit (cdr put))))
@@ -374,7 +408,7 @@ When ENQUEUE is non-nil and the put cannot complete, park HANDLER."
           (casync--channel-flush-buffer-to-takers ch)
           (casync--box t))
          (t
-          (let ((taker (casync--channel-poll-active-take ch)))
+          (let ((taker (casync--channel-poll-active-take ch (casync--get handler :flag))))
             (cond
              (taker
               (let ((take-cb (casync--handler-commit taker)))
@@ -435,7 +469,8 @@ Return the value, or nil when none is immediately available."
     (and box (casync--unbox box))))
 
 (defun casync-close! (ch)
-  "Close CH.  Pending takers receive buffered values then nil.  Return nil."
+  "Close CH.  Pending takers receive buffered values then nil.
+Closing a worker or timeout channel also stops that operation.  Return nil."
   (unless (casync--get ch :closed)
     (casync--set ch :closed t)
     (let ((buf (casync--get ch :buf))
@@ -445,23 +480,21 @@ Return the value, or nil when none is immediately available."
               (val (when (and buf (> (casync-buffer-count buf) 0))
                      (casync-buffer-remove! buf))))
           (casync--dispatch (lambda () (funcall take-cb val)))))
-      (when buf (casync-buffer-close! buf))))
+      (when buf (casync-buffer-close! buf)))
+    (let ((on-close (casync--get ch :on-close)))
+      (when on-close
+        (casync--set ch :on-close nil)
+        (funcall on-close))))
   nil)
 
 (defun casync-<!! (ch)
   "Take a value from CH, pumping the scheduler until one arrives."
-  (let ((got nil) (result nil))
-    (casync-take! ch (lambda (v) (setq result v got t)))
-    (casync--pump (lambda () got))
-    result))
+  (car (casync-alts!! (list ch))))
 
 (defun casync->!! (ch val)
   "Put VAL on CH, pumping the scheduler until the put completes.
 Return t on success or nil when CH is closed."
-  (let ((got nil) (result nil))
-    (casync-put! ch val (lambda (r) (setq result r got t)))
-    (casync--pump (lambda () got))
-    result))
+  (car (casync-alts!! (list (list ch val)))))
 
 
 (eval-and-compile
@@ -532,22 +565,30 @@ Return a channel that yields BODY's value and then closes."
     (casync-put! result-ch value #'ignore))
   (casync-close! result-ch))
 
-(defun casync--go-resume (it result-ch value)
+(defun casync--go-resume (it result-ch value &optional failure)
   "Resume go iterator IT with VALUE and dispatch its next park request.
-RESULT-CH receives IT's final result."
+RESULT-CH receives IT's final result.  Inject FAILURE at the park if non-nil."
   (let ((request
          (condition-case err
              (let ((casync--in-go t))
-               (cons 'request (iter2-next it value)))
+               (cons 'request (iter2-next it (if failure
+                                                (signal (car failure) (cdr failure))
+                                              value))))
            (iter-end-of-sequence
             (casync--deliver-go-result result-ch (cdr err))
             nil)
+           (quit
+            (casync-close! result-ch)
+            (signal (car err) (cdr err)))
            (error
             (casync-close! result-ch)
             (funcall casync-error-handler err)
             nil))))
     (when request
-      (casync--go-dispatch-request it result-ch (cdr request)))))
+      (condition-case err
+          (casync--go-dispatch-request it result-ch (cdr request))
+        (error
+         (casync--dispatch (lambda () (casync--go-resume it result-ch nil err))))))))
 
 (defun casync--go-dispatch-request (it result-ch request)
   "Perform park REQUEST for go iterator IT bound to RESULT-CH."
@@ -570,58 +611,67 @@ RESULT-CH receives IT's final result."
         (cl-rotatef (aref vec i) (aref vec j))))
     (append vec nil)))
 
-(defun casync--alts (ops opts fret)
-  "Try alt operations OPS with OPTS, delivering (VALUE PORT) to FRET.
-OPS is a list of channels (take) or (CHANNEL VALUE) lists (put).
-OPTS may include `:default VALUE' and `:priority t'."
+(defun casync--unregister-alts (ops flag)
+  "Remove handlers for FLAG from the channels referenced by OPS."
+  (setcar flag nil)
+  (dolist (op ops)
+    (let* ((takep (casync-channel-p op))
+           (ch (if takep op (car-safe op)))
+           (key (if takep :takes :puts)))
+      (when (casync-channel-p ch)
+        (casync--set ch key
+                     (cl-delete-if
+                      (lambda (entry)
+                        (eq flag (casync--get (if takep entry (cdr entry)) :flag)))
+                      (casync--get ch key)))))))
+
+(defun casync--alts (ops opts fret &optional flag)
+  "Try OPS, calling FRET with (VALUE PORT) when one completes.
+OPTS may include `:default VALUE' and `:priority t'.
+FLAG is the optional shared commit cell for cancellation by the caller."
   (let* ((has-default (plist-member opts :default))
-         (priority (plist-get opts :priority))
-         (flag (list t))
-         (n (length ops))
-         (order (if priority
-                    (number-sequence 0 (1- n))
-                  (casync--shuffle (number-sequence 0 (1- n)))))
-         (completed nil))
-    (catch 'casync--alts-done
-      (dolist (i order)
-        (let ((op (nth i ops)))
-          (if (casync-channel-p op)
-              (let* ((ch op)
-                     (handler (casync--make-handler
-                               flag
-                               (lambda (v) (funcall fret (list v ch)))
-                               (not has-default)))
-                     (box (casync--channel-take! ch handler t)))
-                (when box
-                  (setq completed (list (casync--unbox box) ch))
-                  (throw 'casync--alts-done nil)))
-            (let* ((ch (car op))
-                   (val (cadr op))
-                   (handler (casync--make-handler
-                             flag
-                             (lambda (ret) (funcall fret (list ret ch)))
-                             (not has-default)))
-                   (box (casync--channel-put! ch val handler t)))
-              (when box
-                (setq completed (list (casync--unbox box) ch))
-                (throw 'casync--alts-done nil)))))))
-    (cond
-     (completed
-      (casync--dispatch (lambda () (funcall fret completed))))
-     (has-default
-      (when (car flag)
-        (setcar flag nil)
-        (let ((default (plist-get opts :default)))
-          (casync--dispatch (lambda () (funcall fret (list default :default)))))))
-     (t nil))))
+         (flag (or flag (list t)))
+         (order (if (plist-get opts :priority) ops (casync--shuffle ops)))
+         (submitted nil))
+    (unwind-protect
+        (progn
+          (catch 'casync--alts-done
+            (dolist (op order)
+              (let* ((takep (casync-channel-p op))
+                     (ch (if takep op (car-safe op)))
+                     (finish (lambda (value)
+                               (casync--unregister-alts ops flag)
+                               (funcall fret (list value ch))))
+                     (handler (casync--make-handler flag finish (not has-default))))
+                (unless (casync-channel-p ch)
+                  (error "Invalid alt operation: %S" op))
+                (let ((box (if takep
+                               (casync--channel-take! ch handler t)
+                             (casync--channel-put! ch (cadr op) handler t))))
+                  (when box
+                    (casync--dispatch (lambda () (funcall finish (casync--unbox box))))
+                    (throw 'casync--alts-done nil)))))
+            (when has-default
+              (setcar flag nil)
+              (casync--dispatch
+               (lambda () (funcall fret (list (plist-get opts :default) :default))))))
+          (setq submitted t))
+      (unless submitted (casync--unregister-alts ops flag)))))
 
 (defun casync-alts!! (ops &rest opts)
   "Try alt operations OPS with OPTS, pumping until one completes.
-Return (VALUE PORT)."
-  (let ((got nil) (result nil))
-    (casync--alts ops opts (lambda (r) (setq result r got t)))
-    (casync--pump (lambda () got))
-    result))
+Return (VALUE PORT).  An interrupted wait removes its pending operations."
+  (casync--check-blocking)
+  (let ((got nil)
+        (result nil)
+        (flag (list t)))
+    (unwind-protect
+        (progn
+          (casync--alts ops opts (lambda (r) (setq result r got t)) flag)
+          (casync--pump (lambda () got))
+          result)
+      (let ((inhibit-quit t))
+        (casync--unregister-alts ops flag)))))
 
 (defun casync--build-alt (alts-fn clauses)
   "Build an alt form invoking ALTS-FN over CLAUSES.
@@ -709,12 +759,12 @@ Each clause is PORT followed by (BINDINGS BODY...), or `:default EXPR'."
         (due nil))
     (setq casync--timeouts
           (cl-remove-if (lambda (entry)
-                          (when (<= (car entry) (+ now casync-timeout-resolution))
+                          (when (<= (car entry) now)
                             (push entry due)
                             t))
                         casync--timeouts))
     (dolist (entry (sort due (lambda (a b) (< (car a) (car b)))))
-      (setq casync--external-pending (max 0 (1- casync--external-pending)))
+      (cl-decf casync--external-pending)
       (casync-close! (cdr entry)))
     (casync--timeout-reschedule)))
 
@@ -725,6 +775,13 @@ Each clause is PORT followed by (BINDINGS BODY...), or `:default EXPR'."
         (let ((ch (casync-chan)))
           (push (cons deadline ch) casync--timeouts)
           (setq casync--external-pending (1+ casync--external-pending))
+          (casync--set ch :on-close
+                       (lambda ()
+                         (let ((entry (rassq ch casync--timeouts)))
+                           (when entry
+                             (setq casync--timeouts (delq entry casync--timeouts))
+                             (cl-decf casync--external-pending)
+                             (casync--timeout-reschedule)))))
           (casync--timeout-reschedule)
           ch))))
 
@@ -962,20 +1019,45 @@ BUFFER is passed to `casync-chan'."
 
 (defun casync--thread-call (fn)
   "Run FN in a child Emacs process and return a channel with its result."
-  (let ((ch (casync-chan 1)))
-    (setq casync--external-pending (1+ casync--external-pending))
-    (async-start
-     fn
-     (lambda (result)
-       (setq casync--external-pending (max 0 (1- casync--external-pending)))
-       (when result (casync-put! ch result #'ignore))
-       (casync-close! ch)))
+  (let* ((ch (casync-chan 1))
+         (result nil)
+         (received nil)
+         (proc (async-start fn (lambda (value) (setq result value received t))))
+         (buffer (process-buffer proc))
+         (sentinel (process-sentinel proc)))
+    (cl-incf casync--external-pending)
+    (casync--set ch :on-close
+                 (lambda ()
+                   (cl-decf casync--external-pending)
+                   (set-process-sentinel proc #'ignore)
+                   (when (process-live-p proc) (delete-process proc))
+                   (when (buffer-live-p buffer) (kill-buffer buffer))))
+    (set-process-sentinel
+     proc
+     (lambda (child event)
+       (when (memq (process-status child) '(exit signal failed))
+         (let ((failure nil))
+           (unwind-protect
+               (condition-case err
+                   (progn
+                     (unless (and (eq (process-status child) 'exit)
+                                  (zerop (process-exit-status child)))
+                       (error "Casync worker %s" (string-trim event)))
+                     (funcall sentinel child event)
+                     (unless received (error "Casync worker returned no result"))
+                     (when result (casync-offer! ch result)))
+                 (error (setq failure err)))
+             (casync-close! ch))
+           (when failure
+             (casync--dispatch (lambda () (funcall casync-error-handler failure))))))))
     ch))
 
 (defmacro casync-thread (&rest body)
   "Run BODY in a child Emacs process, delivering its result on a channel.
 BODY must be self-contained and return a single serializable value; it
-cannot share channels, closures, or dynamic bindings with the parent."
+cannot share channels, closures, or dynamic bindings with the parent.
+Closing the result channel before completion terminates the worker.
+On failure, close the channel and call `casync-error-handler'."
   (declare (indent 0))
   `(casync--thread-call (lambda () ,@body)))
 
@@ -983,13 +1065,20 @@ cannot share channels, closures, or dynamic bindings with the parent."
   "Take values from FROM, apply async AF with parallelism N, put on TO in order.
 AF is called as (AF INPUT RESULT-CH) and must put results on RESULT-CH and
 close it.  Close TO when FROM is exhausted unless CLOSE is nil.  Return TO."
-  (let ((results (casync-chan n)))
+  (let ((results (casync-chan n))
+        (permits (casync-chan n)))
+    (dotimes (_ n) (casync-offer! permits t))
     (casync-go-loop ()
       (let ((input (casync-<! from)))
         (if (null input)
             (casync-close! results)
+          (casync-<! permits)
           (let ((rc (casync-chan 1)))
-            (funcall af input rc)
+            (condition-case err
+                (funcall af input rc)
+              (error
+               (casync-close! rc)
+               (funcall casync-error-handler err)))
             (casync->! results rc)
             (casync-recur)))))
     (casync-go-loop ()
@@ -999,6 +1088,7 @@ close it.  Close TO when FROM is exhausted unless CLOSE is nil.  Return TO."
           (let ((v nil))
             (while (setq v (casync-<! rc))
               (casync->! to v)))
+          (casync-offer! permits t)
           (casync-recur))))
     to))
 
@@ -1008,7 +1098,10 @@ F maps one input to one output.  Return TO."
   (casync-pipeline-async
    n to
    (lambda (input rc)
-     (casync-go (casync->! rc (funcall f input)) (casync-close! rc)))
+     (casync-go
+       (unwind-protect
+           (casync->! rc (funcall f input))
+         (casync-close! rc))))
    from close))
 
 (defalias 'casync-pipeline-blocking 'casync-pipeline

@@ -89,12 +89,17 @@ All public symbols carry the ~casync-~ prefix.
 - Parking operations (~casync-<!~, ~casync->!~, ~casync-alts!~) are valid
   only directly inside a ~casync-go~ body; they cannot park inside a nested
   lambda or an ~unwind-protect~ cleanup form.
-- ~casync-<!!~ / ~casync->!!~ drive the scheduler instead of blocking a
-  thread, and are valid only at top level (not inside a ~go~ block or a
-  scheduler callback).
-- ~casync-thread~ runs a self-contained body in a child Emacs process; the
+- ~casync-<!!~, ~casync->!!~, and ~casync-alts!!~ drive the scheduler and
+  service Emacs process filters and sentinels while waiting. Call them at
+  top level. ~C-g~ removes the interrupted wait from its channels. Use
+  ~casync-go~ or callbacks to keep accepting commands during a wait.
+- ~casync-thread~ runs a self-contained body in a child Emacs process. The
   body cannot share channels, closures, or dynamic bindings with the parent
-  and must return a single serializable value.
+  and must return a single serializable value. Worker failures close the
+  result channel and call ~casync-error-handler~.
+- Call ~casync-close!~ on a worker's result channel to terminate that
+  worker, or on a timeout channel to cancel its timer. An interrupted
+  wait leaves these channels available to other consumers.
 - Transducer-aware channels (~(chan n xf)~) are not provided.
 
 * Customize
