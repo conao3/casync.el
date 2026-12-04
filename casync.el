@@ -630,6 +630,7 @@ RESULT-CH receives IT's final result.  Inject FAILURE at the park if non-nil."
 OPTS may include `:default VALUE' and `:priority t'.
 FLAG is the optional shared commit cell for cancellation by the caller."
   (let* ((has-default (plist-member opts :default))
+         (return-op (plist-get opts :casync-return-op))
          (flag (or flag (list t)))
          (order (if (plist-get opts :priority) ops (casync--shuffle ops)))
          (submitted nil))
@@ -641,7 +642,9 @@ FLAG is the optional shared commit cell for cancellation by the caller."
                      (ch (if takep op (car-safe op)))
                      (finish (lambda (value)
                                (casync--unregister-alts ops flag)
-                               (funcall fret (list value ch))))
+                               (funcall fret (if return-op
+                                                 (list value ch op)
+                                               (list value ch)))))
                      (handler (casync--make-handler flag finish (not has-default))))
                 (unless (casync-channel-p ch)
                   (error "Invalid alt operation: %S" op))
@@ -679,6 +682,7 @@ Each clause is a port followed by an action (BINDINGS BODY...), or
 the pair `:default DEFAULT'."
   (let ((val-sym (gensym "casync--alt-val-"))
         (port-sym (gensym "casync--alt-port-"))
+        (op-sym (gensym "casync--alt-op-"))
         (res-sym (gensym "casync--alt-res-"))
         (bindings nil)
         (ports nil)
@@ -698,28 +702,33 @@ the pair `:default DEFAULT'."
             (let ((vvar (nth 0 (car action)))
                   (cvar (nth 1 (car action)))
                   (body (cdr action)))
-              (push `((eq ,port-sym ,psym)
+              (push `((eq ,op-sym ,psym)
                       (let (,@(when vvar `((,vvar ,val-sym)))
                             ,@(when cvar `((,cvar ,port-sym))))
                         ,@body))
                     conds))))))
     `(let* (,@(nreverse bindings)
-            (,res-sym (,alts-fn (list ,@(nreverse ports))
-                                ,@(when has-default (list :default default-form))))
+            (,res-sym (,alts-fn (list ,@(nreverse ports)) :casync-return-op t
+                                ,@(when has-default '(:default nil))))
             (,val-sym (nth 0 ,res-sym))
-            (,port-sym (nth 1 ,res-sym)))
+            (,port-sym (nth 1 ,res-sym))
+            (,op-sym (nth 2 ,res-sym)))
        (cond ,@(nreverse conds)
              ,@(when has-default
-                 `(((eq ,port-sym :default) ,val-sym)))))))
+                 `(((eq ,port-sym :default) ,default-form)))))))
 
 (defmacro casync-alt! (&rest clauses)
   "Select among CLAUSES inside a go block.
-Each clause is PORT followed by (BINDINGS BODY...), or `:default EXPR'."
+Each clause is OP followed by (BINDINGS BODY...), or `:default EXPR'.
+OP is a channel for a take, or a (CHANNEL VALUE) list for a put.
+BINDINGS names the result and the channel."
   (casync--build-alt 'casync-alts! clauses))
 
 (defmacro casync-alt!! (&rest clauses)
   "Select among CLAUSES, pumping the scheduler until one completes.
-Each clause is PORT followed by (BINDINGS BODY...), or `:default EXPR'."
+Each clause is OP followed by (BINDINGS BODY...), or `:default EXPR'.
+OP is a channel for a take, or a (CHANNEL VALUE) list for a put.
+BINDINGS names the result and the channel."
   (casync--build-alt 'casync-alts!! clauses))
 
 

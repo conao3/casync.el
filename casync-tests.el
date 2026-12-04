@@ -428,6 +428,30 @@ expands correctly, and with a fresh scheduler state."
   (casync-<!! (casync-go (casync-alt! (casync-chan) ((v) :failed) :default 42))))
 
 
+(casync-deftest-thunk casync-alt/blocking-put-selects-correct-clause
+    :equal '((t t) :sent)
+  (let ((ch (casync-chan 1)))
+    (list (casync-alt!!
+           ch (() :wrong-clause)
+           (list ch :sent) ((value port) (list value (eq port ch))))
+          (casync-poll! ch))))
+
+(casync-deftest-thunk casync-alt/parking-put-selects-correct-clause
+    :equal '((t t) :sent)
+  (let ((ch (casync-chan 1)))
+    (list (casync-<!!
+           (casync-go
+            (casync-alt!
+             ch (() :wrong-clause)
+             (list ch :sent) ((value port) (list value (eq port ch))))))
+          (casync-poll! ch))))
+
+(casync-deftest-thunk casync-alt/default-is-lazy :equal '(:ready :fallback)
+  (let ((ch (casync-chan 1)))
+    (casync-offer! ch :ready)
+    (list (casync-alt!! ch ((value) value) :default (error "Unexpected default"))
+          (casync-alt!! ch ((value) value) :default :fallback))))
+
 (casync-deftest-thunk casync-timeout/returns-nil :eq nil
   (casync-<!! (casync-timeout 20)))
 
