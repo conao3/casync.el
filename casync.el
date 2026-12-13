@@ -1133,7 +1133,7 @@ F maps one input to one output.  Return TO."
          (casync-close! rc))))
    from close))
 
-(defalias 'casync-pipeline-blocking 'casync-pipeline
+(defalias 'casync-pipeline-blocking #'casync-pipeline
   "Like `casync-pipeline'.
 Offload genuinely blocking or CPU-bound work with `casync-thread' inside F.")
 
