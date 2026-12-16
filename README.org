@@ -60,7 +60,14 @@ Files that use ~casync-go~ must enable lexical binding.
 
   ;; Pipeline combinators.
   (casync-<!! (casync-into nil (casync-to-chan! '(1 1 2 3 3))))   ;=> (1 1 2 3 3)
-  (casync-<!! (casync-into nil (casync-unique (casync-to-chan! '(1 1 2 3 3)))))   ;=> (1 2 3 4)
+  (casync-<!! (casync-into nil (casync-unique (casync-to-chan! '(1 1 2 3 3)))))   ;=> (1 2 3)
+
+  ;; Filter preserves matching values; keep transforms and drops nil results.
+  (casync-<!! (casync-into nil (casync-filter #'cl-oddp (casync-to-chan! '(1 2 3)))))
+  ;; => (1 3)
+  (casync-<!! (casync-into nil (casync-keep (lambda (x) (and (stringp x) (string-to-number x)))
+                           (casync-to-chan! '("2" :skip "4")))))
+  ;; => (2 4)
 
   ;; Select among operations.
   (casync-<!! (casync-go (casync-alts! (list (casync-timeout 100)) :default :none)))   ;=> (:none :default)
@@ -98,9 +105,18 @@ All public symbols carry the ~casync-~ prefix.
   body cannot share channels, closures, or dynamic bindings with the parent
   and must return a single serializable value. Worker failures close the
   result channel and call ~casync-error-handler~.
+- ~casync-filter~ and ~casync-keep~ return new channels. They keep input
+  order and take an optional output buffer. A predicate or transform error
+  closes the output and reports the error through ~casync-error-handler~.
+- Closing a channel rejects new puts. Takes still drain buffered values
+  and puts that had already parked, then return nil. A promise channel
+  instead keeps delivering its first value even after closing.
+- ~casync-alts!~ and ~casync-alts!!~ validate every alternative before taking
+  or putting a value. ~:priority t~ tries the alternatives in list order.
 - Call ~casync-close!~ on a worker's result channel to terminate that
-  worker, or on a timeout channel to cancel its timer. An interrupted
-  wait leaves these channels available to other consumers.
+  worker, or on a timeout channel to cancel its timer. Nearby deadlines
+  may share that timeout channel. An interrupted wait leaves these
+  channels available to other consumers.
 - Transducer-aware channels (~(chan n xf)~) are not provided.
 
 * Customize
