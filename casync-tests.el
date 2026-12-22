@@ -1113,6 +1113,86 @@ expands correctly, and with a fresh scheduler state."
      '(t t nil nil nil nil nil))))
 
 
+(cort-deftest casync-validation/buffers-and-predicates
+  '((:equal
+     (list (casync-buffer-p (casync-buffer 1))
+           (casync-buffer-p (casync-dropping-buffer 1))
+           (casync-buffer-p (casync-sliding-buffer 1))
+           (casync-buffer-p (casync-promise-buffer))
+           (casync-buffer-p (casync-chan 1))
+           (casync-buffer-p '(1 2))
+           (casync-buffer-p nil))
+     '(t t t t nil nil nil))
+    (:cort-error wrong-type-argument (casync-buffer 0))
+    (:cort-error wrong-type-argument (casync-buffer -1))
+    (:cort-error wrong-type-argument (casync-buffer "2"))
+    (:cort-error wrong-type-argument (casync-dropping-buffer 0))
+    (:cort-error wrong-type-argument (casync-sliding-buffer 0))
+    (:cort-error wrong-type-argument (casync-buffer-count '(not-a-buffer)))))
+
+(cort-deftest casync-validation/public-entry-types
+  '((:equal
+     (let ((plain (list 1 2)))
+       (list (condition-case nil (casync-close! plain) (wrong-type-argument :rejected))
+             plain))
+     '(:rejected (1 2)))
+    (:cort-error wrong-type-argument (casync-partition 0 (casync-chan)))
+    (:cort-error wrong-type-argument (casync-take "2" (casync-chan)))
+    (:cort-error wrong-type-argument (casync-timeout "10"))
+    (:cort-error wrong-type-argument
+     (casync-pipeline-async 0 (casync-chan) #'ignore (casync-chan)))
+    (:cort-error wrong-type-argument (casync-tap :bad (casync-chan)))
+    (:cort-error wrong-type-argument (casync-untap (casync-mult (casync-chan)) :bad))
+    (:cort-error wrong-type-argument (casync-admix :bad (casync-chan)))
+    (:cort-error wrong-type-argument (casync-unmix (casync-mix (casync-chan)) :bad))
+    (:cort-error wrong-type-argument (casync-sub :bad :topic (casync-chan)))))
+
+(casync-deftest-thunk casync-channel/put-optional-callback :eq :two-arg
+  (let ((ch (casync-chan 1)))
+    (casync-put! ch :two-arg)
+    (casync-<!! ch)))
+
+(casync-deftest-thunk casync-go-loop/recur-arity-mismatch
+    :equal '(nil nil 2)
+  (let ((errors nil))
+    (let ((casync-error-handler (lambda (e) (push e errors))))
+      (let ((r1 (casync-<!!
+                 (casync-go-loop ((a 1) (b 2))
+                   (if (= a 1) (casync-recur 10) (+ a b)))))
+            (r2 (casync-<!!
+                 (casync-go-loop ((a 1) (b 2))
+                   (if (= a 1) (casync-recur 10 20 30) (+ a b))))))
+        (list r1 r2 (length errors))))))
+
+(casync-deftest-thunk casync-alt/priority-option
+    :equal '(:first :second :first :second)
+  (let ((c1 (casync-test--ident :first))
+        (c2 (casync-test--ident :second))
+        (c3 (casync-test--ident :first))
+        (c4 (casync-test--ident :second)))
+    (list (casync-alt!! c1 ((v) v) c2 ((v) v) :priority t)
+          (casync-poll! c2)
+          (casync-<!!
+           (casync-go
+             (casync-alt! c3 ((v) v) c4 ((v) v) :priority t)))
+          (casync-poll! c4))))
+
+(cort-deftest casync-alt/syntax-and-opts-validation
+  '((:cort-error error (macroexpand '(casync-alt!)))
+    (:cort-error error (macroexpand '(casync-alt! c)))
+    (:cort-error error (macroexpand '(casync-alt! c 1)))
+    (:cort-error error (macroexpand '(casync-alt! c ((a b c) a))))
+    (:cort-error error (macroexpand '(casync-alt! c ((:kw) :bad))))
+    (:cort-error error (macroexpand '(casync-alt! c ((v) v) :default 1 :default 2)))
+    (:cort-error error (macroexpand '(casync-alt! c ((v) v) :priority t :priority nil)))
+    (:cort-error error (macroexpand '(casync-alt! c ((v) v) :unknown t)))
+    (:cort-error error (casync-test-fresh (casync-alts!! nil)))
+    (:equal (casync-test-fresh (casync-alts!! nil :default :ok)) '(:ok :default))
+    (:cort-error error (casync-test-fresh (casync-alts!! (list (casync-chan)) :unknown t)))
+    (:cort-error error (casync-test-fresh (casync-alts!! (list (casync-chan)) :casync-return-op t)))
+    (:cort-error error (casync-test-fresh (casync-alts!! (list (casync-chan)) :priority)))))
+
+
 (provide 'casync-tests)
 
 ;;; casync-tests.el ends here
