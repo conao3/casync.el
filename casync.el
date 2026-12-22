@@ -1059,11 +1059,12 @@ for a put.  BINDINGS names up to two variables for result and channel."
 
 (defun casync--timeout-reuse (deadline)
   "Return a pending timeout channel coalescing with quantized DEADLINE."
-  (let ((limit (+ deadline casync-timeout-resolution 1e-9))
+  (let ((min-deadline (- deadline (* casync-timeout-resolution 0.001)))
+        (limit (+ deadline (* casync-timeout-resolution 1.001)))
         (rest casync--timeouts)
         (found nil))
     (while (and rest (not found) (<= (caar rest) limit))
-      (when (>= (caar rest) deadline)
+      (when (>= (caar rest) min-deadline)
         (setq found (cdar rest)))
       (setq rest (cdr rest)))
     found))

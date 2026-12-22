@@ -1503,6 +1503,424 @@ expands correctly, and with a fresh scheduler state."
             (casync-close! t2)))))))
 
 
+(casync-deftest-thunk casync-ops/untap-and-unmix
+    :equal '((10) (10 20) (100 200 300) 999)
+  (let* ((msrc (casync-chan))
+         (m (casync-mult msrc))
+         (t1 (casync-tap m (casync-chan 4)))
+         (t2 (casync-tap m (casync-chan 4))))
+    (casync->!! msrc 10)
+    (casync--pump (lambda ()
+                    (and (= (casync-buffer-count (casync--get t1 :buf)) 1)
+                         (= (casync-buffer-count (casync--get t2 :buf)) 1))))
+    (casync-untap m t1)
+    (casync->!! msrc 20)
+    (casync-close! msrc)
+    (casync-close! t1)
+    (let* ((out (casync-chan 8))
+           (mx (casync-mix out))
+           (in1 (casync-chan 4))
+           (in2 (casync-chan 4)))
+      (casync-admix mx in1)
+      (casync-admix mx in2)
+      (casync-offer! in1 100)
+      (casync--pump (lambda () (= (casync-buffer-count (casync--get out :buf)) 1)))
+      (casync-unmix mx in1)
+      (casync-test--settle)
+      (casync-offer! in1 999)
+      (casync-offer! in2 200)
+      (casync-offer! in2 300)
+      (casync-close! in2)
+      (casync--pump (lambda () (= (casync-buffer-count (casync--get out :buf)) 3)))
+      (casync-close! out)
+      (list (casync-<!! (casync-into nil t1))
+            (casync-<!! (casync-into nil t2))
+            (casync-<!! (casync-into nil out))
+            (casync-poll! in1)))))
+
+(casync-deftest-thunk casync-pipeline/blocking-and-af-sync-error
+    :equal '((10 20 30) (10 30) 1)
+  (let ((to1 (casync-chan))
+        (to2 (casync-chan))
+        (errs 0))
+    (casync-pipeline-blocking 2 to1 (lambda (x) (* x 10))
+                              (casync-to-chan! '(1 2 3)))
+    (let ((casync-error-handler (lambda (_e) (cl-incf errs))))
+      (casync-pipeline-async
+       2 to2
+       (lambda (v rc)
+         (when (= v 2)
+           (error "Synchronous af failure"))
+         (casync-go
+           (casync->! rc (* v 10))
+           (casync-close! rc)))
+       (casync-to-chan! '(1 2 3)))
+      (list (casync-<!! (casync-into nil to1))
+            (casync-<!! (casync-into nil to2))
+            errs))))
+
+(casync-deftest-thunk casync-channel/on-caller-and-pending-take-limit
+    :equal '(:none :v1 :v2 :none t t t :first)
+  (let ((c1 (casync-test--ident :v1))
+        (c2 (casync-test--ident :v2))
+        (c3 (casync-chan 1))
+        (c4 (casync-chan 1))
+        (r-async-take :none)
+        (r-sync-take :none)
+        (r-async-put :none)
+        (r-sync-put :none))
+    (casync-take! c1 (lambda (v) (setq r-async-take v)) nil)
+    (let ((snap-async-take r-async-take))
+      (casync-test--settle)
+      (casync-take! c2 (lambda (v) (setq r-sync-take v)) t)
+      (casync-put! c3 :p1 (lambda (ok) (setq r-async-put ok)) nil)
+      (let ((snap-async-put r-async-put))
+        (casync-test--settle)
+        (casync-put! c4 :p2 (lambda (ok) (setq r-sync-put ok)) t)
+        (let ((limit-ch (casync-chan))
+              (first-taken nil)
+              (limit-err nil))
+          (casync-take! limit-ch (lambda (v) (setq first-taken v)))
+          (dotimes (_ 1023)
+            (casync-take! limit-ch #'ignore))
+          (setq limit-err
+                (condition-case nil
+                    (progn (casync-take! limit-ch #'ignore) nil)
+                  (error t)))
+          (casync->!! limit-ch :first)
+          (list snap-async-take
+                r-async-take
+                r-sync-take
+                snap-async-put
+                r-async-put
+                r-sync-put
+                limit-err
+                first-taken))))))
+
+(casync-deftest-thunk casync-channel/dropping-and-sliding-integration
+    :equal '((:a :b) (:c :d))
+  (let ((drop-ch (casync-chan (casync-dropping-buffer 2)))
+        (slide-ch (casync-chan (casync-sliding-buffer 2))))
+    (dolist (v '(:a :b :c :d))
+      (casync->!! drop-ch v)
+      (casync->!! slide-ch v))
+    (casync-close! drop-ch)
+    (casync-close! slide-ch)
+    (list (casync-<!! (casync-into nil drop-ch))
+          (casync-<!! (casync-into nil slide-ch)))))
+
+(casync-deftest-thunk casync-ops/close-nil-keeps-outputs-open
+    :equal '((1 2 :after)
+             (3 4 :after)
+             ((:k . 1) :after)
+             (10 20 :after)
+             (100 200 :after))
+  (let ((out-onto (casync-chan 4))
+        (out-pipe (casync-chan 4))
+        (pub-src (casync-chan 4))
+        (out-sub (casync-chan 4))
+        (out-pipe-fn (casync-chan 4))
+        (out-pipe-async (casync-chan 4)))
+    ;; onto-chan! with close = nil
+    (casync-<!! (casync-onto-chan! out-onto '(1 2) nil))
+    (casync-offer! out-onto :after)
+    (casync-close! out-onto)
+    ;; pipe with close = nil
+    (let ((in-pipe (casync-to-chan! '(3 4))))
+      (casync-pipe in-pipe out-pipe nil)
+      (casync--pump (lambda () (= (casync-buffer-count (casync--get out-pipe :buf)) 2)))
+      (casync-test--settle)
+      (casync-offer! out-pipe :after)
+      (casync-close! out-pipe))
+    ;; sub with close = nil
+    (let ((p (casync-pub pub-src #'car)))
+      (casync-sub p :k out-sub nil)
+      (casync->!! pub-src '(:k . 1))
+      (casync-close! pub-src)
+      (casync--pump (lambda () (= (casync-buffer-count (casync--get out-sub :buf)) 1)))
+      (casync-test--settle)
+      (casync-offer! out-sub :after)
+      (casync-close! out-sub))
+    ;; pipeline with close = nil
+    (casync-pipeline 2 out-pipe-fn (lambda (x) (* x 10))
+                     (casync-to-chan! '(1 2)) nil)
+    (casync--pump (lambda () (= (casync-buffer-count (casync--get out-pipe-fn :buf)) 2)))
+    (casync-test--settle)
+    (casync-offer! out-pipe-fn :after)
+    (casync-close! out-pipe-fn)
+    ;; pipeline-async with close = nil
+    (casync-pipeline-async
+     2 out-pipe-async
+     (lambda (x rc)
+       (casync-go
+         (casync->! rc (* x 100))
+         (casync-close! rc)))
+     (casync-to-chan! '(1 2)) nil)
+    (casync--pump (lambda () (= (casync-buffer-count (casync--get out-pipe-async :buf)) 2)))
+    (casync-test--settle)
+    (casync-offer! out-pipe-async :after)
+    (casync-close! out-pipe-async)
+    (list (casync-<!! (casync-into nil out-onto))
+          (casync-<!! (casync-into nil out-pipe))
+          (casync-<!! (casync-into nil out-sub))
+          (casync-<!! (casync-into nil out-pipe-fn))
+          (casync-<!! (casync-into nil out-pipe-async)))))
+
+(casync-deftest-thunk casync-process/filter-and-sentinel-stream
+    :equal "alpha\nbeta\ngamma\n"
+  (let* ((ch (casync-chan 16))
+         (proc (make-process
+                :name "casync-filter-stream"
+                :command '("sh" "-c"
+                           "printf 'alpha\\n'; sleep 0.01; printf 'beta\\n'; sleep 0.01; printf 'gamma\\n'")
+                :noquery t
+                :filter (lambda (_p chunk)
+                          (when (> (length chunk) 0)
+                            (casync-put! ch chunk)))
+                :sentinel (lambda (p _event)
+                            (when (memq (process-status p) '(exit signal failed))
+                              (casync-close! ch))))))
+    (unwind-protect
+        (apply #'concat (casync-<!! (casync-into nil ch)))
+      (when (process-live-p proc)
+        (delete-process proc)))))
+
+(casync-deftest-thunk casync-timeout/epoch-ulp-quantized-reuse :eq t
+  (let ((casync-timeout-resolution 0.1)
+        (fake-now 1797926800.02)
+        (orig-float-time (symbol-function 'float-time)))
+    (cl-letf (((symbol-function 'float-time)
+               (lambda (&optional time)
+                 (if time
+                     (funcall orig-float-time time)
+                   fake-now))))
+      (let ((a (casync-timeout 1000)))
+        (unwind-protect
+            (and (eq a (casync-timeout 950))
+                 (not (eq a (casync-timeout 750))))
+          (casync-close! a)
+          (mapc (lambda (entry) (casync-close! (cdr entry)))
+                (copy-sequence casync--timeouts)))))))
+
+(defun casync-test--pbt-next-rand (state)
+  "Advance deterministic 30-bit LCG STATE and return new integer state."
+  (logand (+ (* state 1103515245) 12345) #x3fffffff))
+
+(defun casync-test--strictly-increasing-subseq-p (sub full)
+  "Return non-nil when SUB is a strictly increasing subsequence of FULL."
+  (let ((ok t)
+        (prev nil)
+        (rest-full full))
+    (dolist (x sub)
+      (when (and prev (<= x prev))
+        (setq ok nil))
+      (setq prev x)
+      (while (and rest-full (not (eql (car rest-full) x)))
+        (setq rest-full (cdr rest-full)))
+      (if rest-full
+          (setq rest-full (cdr rest-full))
+        (setq ok nil)))
+    ok))
+
+(defun casync-test--run-pbt-scenario (seed)
+  "Run one deterministic randomized channel scenario for SEED."
+  (casync-test-fresh
+   (let* ((rng seed)
+          (next-int (lambda (bound)
+                      (setq rng (casync-test--pbt-next-rand rng))
+                      (% (ash rng -4) bound)))
+          (kind-idx (funcall next-int 5))
+          (cap (1+ (funcall next-int 4)))
+          (kind (nth kind-idx '(unbuffered fixed dropping sliding promise)))
+          (ch (pcase kind
+                ('unbuffered (casync-chan))
+                ('fixed (casync-chan cap))
+                ('dropping (casync-chan (casync-dropping-buffer cap)))
+                ('sliding (casync-chan (casync-sliding-buffer cap)))
+                ('promise (casync-promise-chan))))
+          (aux (casync-chan 2))
+          (next-id 0)
+          (accepted nil)
+          (taken nil)
+          (cb-counts nil)
+          (op-log nil))
+     (dotimes (_ 45)
+       (let ((op (funcall next-int 8)))
+         (pcase op
+           (0 ;; casync-put!
+            (let* ((id (cl-incf next-id))
+                   (on-caller (= (funcall next-int 2) 1))
+                   (cnt (list 0)))
+              (push cnt cb-counts)
+              (push (list 'put! id on-caller) op-log)
+              (casync-put! ch id
+                           (lambda (ok)
+                             (cl-incf (car cnt))
+                             (when ok (push id accepted)))
+                           on-caller)))
+           (1 ;; casync-take!
+            (let* ((on-caller (= (funcall next-int 2) 1))
+                   (cnt (list 0)))
+              (push cnt cb-counts)
+              (push (list 'take! on-caller) op-log)
+              (casync-take! ch
+                            (lambda (v)
+                              (cl-incf (car cnt))
+                              (when v (push v taken)))
+                            on-caller)))
+           (2 ;; casync-offer!
+            (let ((id (cl-incf next-id)))
+              (push (list 'offer! id) op-log)
+              (when (casync-offer! ch id)
+                (push id accepted))))
+           (3 ;; casync-poll!
+            (push '(poll!) op-log)
+            (let ((v (casync-poll! ch)))
+              (when v (push v taken))))
+           (4 ;; casync-alts! take via go
+            (let ((cnt (list 0))
+                  (use-default (= (funcall next-int 2) 1)))
+              (push cnt cb-counts)
+              (push (list 'alts-take use-default) op-log)
+              (casync-offer! aux :aux)
+              (casync-go
+                (let ((res (if use-default
+                               (casync-alts! (list ch aux) :default :def)
+                             (casync-alts! (list ch aux)))))
+                  (cl-incf (car cnt))
+                  (when (and (eq (nth 1 res) ch) (nth 0 res))
+                    (push (nth 0 res) taken))))))
+           (5 ;; casync-alts! put via go
+            (let ((id (cl-incf next-id))
+                  (cnt (list 0))
+                  (use-default (= (funcall next-int 2) 1)))
+              (push cnt cb-counts)
+              (push (list 'alts-put id use-default) op-log)
+              (casync-poll! aux)
+              (casync-go
+                (let ((res (if use-default
+                               (casync-alts! (list (list ch id) (list aux :aux))
+                                             :default nil)
+                             (casync-alts! (list (list ch id) (list aux :aux))))))
+                  (cl-incf (car cnt))
+                  (when (and (eq (nth 1 res) ch) (nth 0 res))
+                    (push id accepted))))))
+           (6 ;; drain one scheduler batch
+            (push '(drain) op-log)
+            (casync--run-pending))
+           (7 ;; close channel occasionally late in run
+            (when (> (funcall next-int 4) 2)
+              (push '(close!) op-log)
+              (casync-close! ch))))))
+     ;; Close channels and drain all remaining values and callbacks.
+     (casync-close! ch)
+     (casync-close! aux)
+     (casync-test--settle)
+     (if (eq kind 'promise)
+         (let ((v (casync-poll! ch)))
+           (when v (push v taken)))
+       (let ((done nil))
+         (while (not done)
+           (let ((got nil)
+                 (val nil))
+             (casync-take! ch (lambda (v) (setq got t val v)) t)
+             (casync-test--settle)
+             (if (and got val)
+                 (push val taken)
+               (setq done t))))))
+     (casync-test--settle)
+     (let ((accepted-sorted (sort (copy-sequence accepted) #'<))
+           (taken-chrono (reverse taken))
+           (taken-sorted (sort (copy-sequence taken) #'<))
+           (bad-cb (cl-find-if (lambda (c) (> (car c) 1)) cb-counts)))
+       (when bad-cb
+         (error "PBT callback ran more than once (seed=%d kind=%S ops=%S)"
+                seed kind (reverse op-log)))
+       (when (or (casync--get ch :takes)
+                 (casync--get ch :puts)
+                 (/= casync--external-pending 0))
+         (error "PBT residual channel/scheduler state (seed=%d kind=%S takes=%S puts=%S ext=%d ops=%S)"
+                seed kind (casync--get ch :takes) (casync--get ch :puts)
+                casync--external-pending (reverse op-log)))
+       (pcase kind
+         ((or 'unbuffered 'fixed)
+          (unless (equal taken-sorted accepted-sorted)
+            (error "PBT conservation mismatch (seed=%d kind=%S accepted=%S taken=%S ops=%S)"
+                   seed kind accepted-sorted taken-sorted (reverse op-log))))
+         ((or 'dropping 'sliding)
+          (unless (casync-test--strictly-increasing-subseq-p
+                   taken-sorted accepted-sorted)
+            (error "PBT dropping/sliding order violation (seed=%d kind=%S accepted=%S taken=%S ops=%S)"
+                   seed kind accepted-sorted taken-chrono (reverse op-log))))
+         ('promise
+          (if accepted-sorted
+              (let ((winner (car taken-chrono)))
+                (unless (and winner
+                             (memql winner accepted-sorted)
+                             (cl-every (lambda (x) (eql x winner)) taken-chrono))
+                  (error "PBT promise mismatch (seed=%d accepted=%S taken=%S ops=%S)"
+                         seed accepted-sorted taken-chrono (reverse op-log))))
+            (when taken-chrono
+              (error "PBT unfulfilled promise yielded value (seed=%d taken=%S ops=%S)"
+                     seed taken-chrono (reverse op-log)))))))
+     t)))
+
+(cort-deftest casync-pbt/deterministic-channel-invariants
+  '((:eq
+     (let ((ok t))
+       (dotimes (i 80)
+         (unless (casync-test--run-pbt-scenario (+ 1000 (* i 37)))
+           (setq ok nil)))
+       ok)
+     t)
+    (:eq
+     ;; Strict FIFO ordering check across fixed and unbuffered channels:
+     ;; put slots in issue order (filtered to accepted puts) must match
+     ;; take slots in issue order (filtered to non-nil takes).
+     (let ((ok t))
+       (dotimes (i 30)
+         (casync-test-fresh
+          (let* ((rng (+ 9000 (* i 53)))
+                 (ch (if (cl-evenp i) (casync-chan) (casync-chan (1+ (% i 4)))))
+                 (next-id 0)
+                 (put-slots nil)
+                 (take-slots nil))
+            (dotimes (_ 40)
+              (setq rng (casync-test--pbt-next-rand rng))
+              (pcase (% (ash rng -4) 5)
+                (0 (let* ((id (cl-incf next-id))
+                          (slot (list nil)))
+                     (push slot put-slots)
+                     (casync-put! ch id (lambda (okp) (when okp (setcar slot id))) t)))
+                (1 (let ((slot (list nil)))
+                     (push slot take-slots)
+                     (casync-take! ch (lambda (v) (setcar slot v)) t)))
+                (2 (let ((id (cl-incf next-id)))
+                     (when (casync-offer! ch id)
+                       (push (list id) put-slots))))
+                (3 (let ((v (casync-poll! ch)))
+                     (when v
+                       (push (list v) take-slots))))
+                (4 (casync-test--settle))))
+            (casync-close! ch)
+            (casync-test--settle)
+            (let ((more t))
+              (while more
+                (let ((v :pending))
+                  (casync-take! ch (lambda (r) (setq v r)) t)
+                  (casync-test--settle)
+                  (if v
+                      (push (list v) take-slots)
+                    (setq more nil)))))
+            (let ((accepted-fifo (delq nil (mapcar #'car (reverse put-slots))))
+                  (taken-fifo (delq nil (mapcar #'car (reverse take-slots)))))
+              (unless (equal taken-fifo accepted-fifo)
+                (error "PBT FIFO violation (i=%d accepted=%S taken=%S)"
+                       i accepted-fifo taken-fifo))))))
+       ok)
+     t)))
+
+
 (provide 'casync-tests)
 
 ;;; casync-tests.el ends here
