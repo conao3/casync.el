@@ -284,7 +284,7 @@ The argument is the error object as produced by `condition-case'."
     (casync--ensure-timer 0.001)))
 
 (defun casync--check-blocking ()
-  "Reject blocking calls from a go block, scheduler callback or active pump."
+  "Reject a blocking call from a go block, scheduler callback or active pump."
   (when (or casync--draining casync--in-go casync--pumping)
     (error "Blocking operation called inside casync")))
 
@@ -1326,7 +1326,7 @@ and report the error through `casync-error-handler'."
     out))
 
 (defun casync-filter (pred ch &optional buffer)
-  "Return a channel of values from CH for which PRED returns non-nil.
+  "Return a channel of values from CH for which PRED is non-nil.
 Like `casync-keep', preserve order, use BUFFER for the output and
 close the output when CH is exhausted or PRED signals."
   (casync--check-function pred)
