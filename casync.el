@@ -155,6 +155,18 @@ The argument is the error object as produced by `condition-case'.")
   "Report ERR by logging it."
   (message "Unhandled casync error: %S" err))
 
+(defun casync--handle-error (err)
+  "Report ERR through `casync-error-handler', isolating handler errors."
+  (condition-case handler-err
+      (funcall casync-error-handler err)
+    (error
+     (ignore-errors
+       (display-warning
+        'casync
+        (format "Error in `casync-error-handler' (%S) while handling %S"
+                handler-err err)
+        :error)))))
+
 (defun casync--enqueue (thunk)
   "Append THUNK to the run queue."
   (let ((cell (list thunk)))
@@ -173,6 +185,8 @@ The argument is the error object as produced by `condition-case'.")
 
 (defun casync--ensure-timer (&optional delay)
   "Schedule a drain of the run queue after DELAY seconds, if needed."
+  (when (and casync--timer (not (memq casync--timer timer-list)))
+    (setq casync--timer nil))
   (when (and casync--run-queue
              (not (or casync--draining casync--pumping casync--timer)))
     (setq casync--timer (run-at-time (or delay 0) nil #'casync--drain-timer))))
@@ -191,7 +205,7 @@ The argument is the error object as produced by `condition-case'.")
   "Run THUNK, routing any error to `casync-error-handler'."
   (condition-case err
       (funcall thunk)
-    (error (funcall casync-error-handler err))))
+    (error (casync--handle-error err))))
 
 (defun casync--run-pending (&optional donep)
   "Run pending thunks in order until the batch expires or DONEP succeeds."
@@ -215,6 +229,16 @@ The argument is the error object as produced by `condition-case'.")
   (when (or casync--draining casync--in-go casync--pumping)
     (error "Blocking operation called inside casync")))
 
+(defun casync--next-timer-delay ()
+  "Return seconds until the soonest active timer in `timer-list', or nil."
+  (let ((now (current-time))
+        (best nil))
+    (dolist (tm timer-list best)
+      (when (and (timerp tm) (null (aref tm 0)))
+        (let ((wait (max 0.0 (- (float (timer-until tm now))))))
+          (when (or (null best) (< wait best))
+            (setq best wait)))))))
+
 (defun casync--pump (donep &optional timeout)
   "Drive the scheduler until DONEP is non-nil.
 TIMEOUT, when non-nil, is the maximum number of seconds to wait.
@@ -232,15 +256,21 @@ Signal an error on timeout or when no progress can be made."
               ;; Flush ready filters and sentinels, including those for
               ;; processes that exited just before this iteration.
               (accept-process-output nil 0)
-              (cond
-               ((or casync--run-queue (funcall donep)))
-               ((or (> casync--external-pending 0)
-                    (cl-some (lambda (proc)
-                               (memq (process-status proc) '(run open connect)))
-                             (process-list)))
-                (accept-process-output
-                 nil (if deadline (max 0 (min 0.05 (- deadline (float-time)))) 0.05)))
-               (t (error "Deadlock: no pending work")))))
+              (unless (or casync--run-queue (funcall donep))
+                (let ((timer-wait (casync--next-timer-delay)))
+                  (if (or timer-wait
+                          (> casync--external-pending 0)
+                          (cl-some (lambda (proc)
+                                     (memq (process-status proc)
+                                           '(run open connect)))
+                                   (process-list)))
+                      (let ((wait (if timer-wait
+                                      (max 0.001 (min 0.05 timer-wait))
+                                    0.05)))
+                        (when deadline
+                          (setq wait (max 0.0 (min wait (- deadline (float-time))))))
+                        (accept-process-output nil wait))
+                    (error "Deadlock: no pending work"))))))
           t)
       (casync--ensure-timer))))
 
@@ -488,10 +518,23 @@ a worker or timeout channel also stops that operation.  Return nil."
     (casync--set ch :closed t)
     (let ((buf (casync--get ch :buf))
           (taker nil))
+      (when buf
+        (casync--channel-fill-buffer-from-puts ch))
       (while (setq taker (casync--channel-poll-active-take ch))
         (casync--handler-commit taker)
-        (casync--notify taker (when (and buf (> (casync-buffer-count buf) 0))
-                               (casync-buffer-remove! buf))))
+        (cond
+         ((and buf (> (casync-buffer-count buf) 0))
+          (let ((val (casync-buffer-remove! buf)))
+            (casync--channel-fill-buffer-from-puts ch)
+            (casync--notify taker val)))
+         (t
+          (let ((put (casync--channel-poll-active-put ch)))
+            (if put
+                (progn
+                  (casync--handler-commit (cdr put))
+                  (casync--notify (cdr put) t)
+                  (casync--notify taker (car put)))
+              (casync--notify taker nil))))))
       (when buf (casync-buffer-close! buf)))
     (let ((on-close (casync--get ch :on-close)))
       (when on-close
@@ -567,17 +610,26 @@ binding values; any other value finishes the loop and is delivered."
               (setq ,again t))))
         ,ret))))
 
+(defvar casync--go-done-tag (make-symbol "casync-go-done")
+  "Unique marker wrapping normal `casync-go' completion values.")
+
 (defmacro casync-go (&rest body)
   "Run BODY asynchronously as a go block.
 Return a channel that yields BODY's value and then closes."
   (declare (indent 0))
-  `(casync--run-go (iter2-lambda () ,@body))))
+  (let ((iter2-detect-nested-lambda-yields t))
+    `(casync--run-go
+      ,(macroexpand-1
+        `(iter2-lambda ()
+           (cons casync--go-done-tag (progn ,@body))))
+      t))))
 
-(defun casync--run-go (machine)
-  "Start go MACHINE and return its result channel."
+(defun casync--run-go (machine &optional wrapped)
+  "Start go MACHINE and return its result channel.
+When WRAPPED is non-nil, expect completion to carry `casync--go-done-tag'."
   (let ((it (funcall machine))
         (result-ch (casync-chan 1)))
-    (casync--dispatch (lambda () (casync--go-resume it result-ch nil)))
+    (casync--dispatch (lambda () (casync--go-resume it result-ch nil nil wrapped)))
     result-ch))
 
 (defun casync--deliver-go-result (result-ch value)
@@ -586,42 +638,52 @@ Return a channel that yields BODY's value and then closes."
     (casync-put! result-ch value #'ignore))
   (casync-close! result-ch))
 
-(defun casync--go-resume (it result-ch value &optional failure)
+(defun casync--go-resume (it result-ch value &optional failure wrapped)
   "Resume go iterator IT with VALUE and dispatch its next park request.
 RESULT-CH receives its final value.  Signal FAILURE at the park
-expression inside IT when non-nil."
+expression inside IT when non-nil.  When WRAPPED is non-nil, treat an
+untagged `iter-end-of-sequence' as an unhandled error."
   (let ((request
          (condition-case err
              (let ((casync--in-go t)
                    (casync--park-failure failure))
                (cons 'request (iter2-next it value)))
            (iter-end-of-sequence
-            (casync--deliver-go-result result-ch (cdr err))
+            (let ((final (cdr err)))
+              (if (not wrapped)
+                  (casync--deliver-go-result result-ch final)
+                (if (and (consp final) (eq (car final) casync--go-done-tag))
+                    (casync--deliver-go-result result-ch (cdr final))
+                  (casync-close! result-ch)
+                  (casync--handle-error err))))
             nil)
            (quit
             (casync-close! result-ch)
             (signal (car err) (cdr err)))
            (error
             (casync-close! result-ch)
-            (funcall casync-error-handler err)
+            (casync--handle-error err)
             nil))))
     (when request
       (let* ((op (cdr request))
              (checked (eq (car-safe op) :checked)))
         (condition-case err
-            (casync--go-dispatch-request it result-ch (if checked (cdr op) op))
+            (casync--go-dispatch-request it result-ch
+                                         (if checked (cdr op) op)
+                                         wrapped)
           (error
            (casync--dispatch
             (lambda ()
               (if checked
-                  (casync--go-resume it result-ch nil err)
+                  (casync--go-resume it result-ch nil err wrapped)
                 ;; Former macro expansions have no park-side error check.
                 (casync-close! result-ch)
-                (funcall casync-error-handler err))))))))))
+                (casync--handle-error err))))))))))
 
-(defun casync--go-dispatch-request (it result-ch request)
-  "Perform park REQUEST for go iterator IT bound to RESULT-CH."
-  (let ((resume (lambda (value) (casync--go-resume it result-ch value))))
+(defun casync--go-dispatch-request (it result-ch request &optional wrapped)
+  "Perform park REQUEST for go iterator IT bound to RESULT-CH.
+Pass WRAPPED through to subsequent resumptions."
+  (let ((resume (lambda (value) (casync--go-resume it result-ch value nil wrapped))))
     (pcase request
       (`(:take ,ch)
        (casync-take! ch resume))
@@ -631,6 +693,31 @@ expression inside IT when non-nil."
        (casync--alts ops opts resume))
       (_ (error "Unknown park request: %S" request)))))
 
+
+(defun casync--finite-list-p (object)
+  "Return non-nil when OBJECT is nil or a finite, nil-terminated list."
+  (let ((hare object)
+        (tortoise object)
+        (done nil)
+        (proper nil))
+    (while (not done)
+      (cond
+       ((null hare)
+        (setq proper t
+              done t))
+       ((not (consp hare))
+        (setq done t))
+       ((null (cdr hare))
+        (setq proper t
+              done t))
+       ((not (consp (cdr hare)))
+        (setq done t))
+       (t
+        (setq hare (cddr hare)
+              tortoise (cdr tortoise))
+        (when (eq hare tortoise)
+          (setq done t)))))
+    proper))
 
 (defun casync--shuffle (list)
   "Return a new list with the elements of LIST in random order."
@@ -657,7 +744,7 @@ expression inside IT when non-nil."
 
 (defun casync--check-alts-ops (ops)
   "Validate all OPS before any alternative can commit or park."
-  (unless (proper-list-p ops)
+  (unless (casync--finite-list-p ops)
     (error "Alt operations must be a proper list"))
   (dolist (op ops)
     (unless (casync-channel-p op)
@@ -718,18 +805,38 @@ If the interruption happens after a match, return the committed result."
   (let ((got nil)
         (result nil)
         (flag (list t))
-        (submitted nil))
+        (submitted nil)
+        (woken nil))
     (unwind-protect
         (condition-case err
             (progn
-              (let ((inhibit-quit t))
+              (let ((inhibit-quit t)
+                    (pre-tail casync--run-queue-tail))
                 (casync--alts ops opts
                               (lambda (r)
-                                (setq result r)
-                                (casync--dispatch (lambda () (setq got t))))
+                                (setq result r
+                                      got t))
                               flag)
-                (setq submitted t))
-              (casync--pump (lambda () got))
+                (setq submitted t)
+                (when (and got (not (eq pre-tail casync--run-queue-tail)))
+                  (setq woken (if pre-tail
+                                  (prog1 (cdr pre-tail)
+                                    (setcdr pre-tail nil)
+                                    (setq casync--run-queue-tail pre-tail))
+                                (prog1 casync--run-queue
+                                  (setq casync--run-queue nil
+                                        casync--run-queue-tail nil))))))
+              (if got
+                  (when woken
+                    (unwind-protect
+                        (let ((casync--draining t))
+                          (while woken
+                            (casync--run-one (pop woken))))
+                      (when woken
+                        (dolist (thunk woken)
+                          (casync--enqueue thunk)))
+                      (casync--ensure-timer)))
+                (casync--pump (lambda () got)))
               result)
           (quit (if result result (signal (car err) (cdr err)))))
       (when (and submitted (car flag))
@@ -1148,7 +1255,7 @@ BUFFER is passed to `casync-chan'."
                  (error (setq failure err)))
              (casync-close! ch))
            (when failure
-             (casync--dispatch (lambda () (funcall casync-error-handler failure))))))))
+             (casync--dispatch (lambda () (casync--handle-error failure))))))))
     ch))
 
 (defmacro casync-thread (&rest body)
@@ -1177,7 +1284,7 @@ close it.  Close TO when FROM is exhausted unless CLOSE is nil.  Return TO."
                 (funcall af input rc)
               (error
                (casync-close! rc)
-               (funcall casync-error-handler err)))
+               (casync--handle-error err)))
             (casync->! results rc)
             (casync-recur)))))
     (casync-go-loop ()

@@ -368,12 +368,33 @@ expands correctly, and with a fresh scheduler state."
       (casync--pump (lambda () captured)))
     captured))
 
-(casync-deftest-thunk casync-go/nested-lambda-park-errors :eq t
-  (let ((captured nil))
-    (let ((casync-error-handler (lambda (_e) (setq captured t))))
-      (casync-go (mapcar (lambda (_x) (casync-<! (casync-chan))) '(1)))
-      (casync--pump (lambda () captured)))
-    captured))
+(cort-deftest casync-go/nested-lambda-park-errors
+  '((:cort-error error
+     (eval '(casync-go (mapcar (lambda (_x) (casync-<! (casync-chan))) '(1))) t))
+    (:cort-error error
+     (eval '(casync-go (lambda () (casync-<! (casync-chan)))) t))))
+
+(casync-deftest-thunk casync-go/nested-go-inside-lambda-allowed :equal '(:a :b)
+  (let ((c1 (casync-test--ident :a))
+        (c2 (casync-test--ident :b)))
+    (let ((chs (casync-<!!
+                (casync-go
+                  (mapcar (lambda (c) (casync-go (casync-<! c)))
+                          (list c1 c2))))))
+      (mapcar #'casync-<!! chs))))
+
+(casync-deftest-thunk casync-go/user-iter-end-of-sequence-routed-to-error-handler
+    :equal '(nil iter-end-of-sequence nil iter-end-of-sequence)
+  (let ((errors nil))
+    (let ((casync-error-handler (lambda (e) (push (car e) errors))))
+      (let ((r1 (casync-<!!
+                 (casync-go
+                   (iter-next (funcall (iter2-lambda () nil))))))
+            (r2 (casync-<!!
+                 (casync-go
+                   (signal 'iter-end-of-sequence :spoof)))))
+        (setq errors (nreverse errors))
+        (list r1 (nth 0 errors) r2 (nth 1 errors))))))
 
 (casync-deftest-thunk casync-promise-chan/fulfills-pending-takers :equal '(:val :val)
   (let ((c (casync-promise-chan)) (r1 :none) (r2 :none))
@@ -1011,6 +1032,85 @@ expands correctly, and with a fresh scheduler state."
         (cl-count-if (lambda (tm) (eq (timer--function tm) #'casync--timeout-fire))
                      timer-list)
         (eq casync-error-handler #'casync--default-error-handler)))
+
+
+(casync-deftest-thunk casync-scheduler/error-handler-failure-isolated
+    :equal '(t (2 3))
+  (let ((casync-error-handler (lambda (_e) (error "Handler failed")))
+        (ran-after nil)
+        (out (casync-chan)))
+    (casync--dispatch (lambda () (error "First failure")))
+    (casync--dispatch (lambda () (setq ran-after t)))
+    (casync--run-pending)
+    (casync-pipeline-async
+     1 out
+     (lambda (x rc)
+       (when (= x 1)
+         (error "Sync af failure"))
+       (casync-offer! rc x)
+       (casync-close! rc))
+     (casync-to-chan! '(1 2 3)))
+    (list ran-after (casync-<!! (casync-into nil out)))))
+
+(casync-deftest-thunk casync-alts/blocking-ready-returns-without-draining-unrelated-queue
+    :equal '(:ready 0 100)
+  (let ((ch (casync-test--ident :ready))
+        (ran 0))
+    (dotimes (_ 100)
+      (casync--dispatch (lambda () (cl-incf ran))))
+    (let ((val (casync-<!! ch))
+          (before-drain ran))
+      (casync--pump (lambda () (= ran 100)))
+      (list val before-drain ran))))
+
+(casync-deftest-thunk casync-scheduler/external-cancel-timer-recovers :equal '(1 2)
+  (let ((log nil))
+    (casync--dispatch (lambda () (push 1 log)))
+    (cancel-timer casync--timer)
+    (casync--dispatch (lambda () (push 2 log)))
+    (let ((deadline (+ (float-time) 1.0)))
+      (while (and (< (length log) 2) (< (float-time) deadline))
+        (accept-process-output nil 0.01)))
+    (nreverse log)))
+
+(casync-deftest-thunk casync-scheduler/external-timer-completes-blocking-take
+    :eq :from-timer
+  (let* ((ch (casync-chan))
+         (tm (run-at-time 0.02 nil (lambda () (casync-put! ch :from-timer #'ignore)))))
+    (unwind-protect
+        (casync-<!! ch)
+      (cancel-timer tm))))
+
+(casync-deftest-thunk casync-channel/close-refills-buffer-and-matches-parked-puts
+    :equal '((:a :b :c nil) (t t))
+  (let ((ch (casync-chan 1))
+        (takes nil)
+        (puts nil))
+    (casync-offer! ch :a)
+    (casync-put! ch :b (lambda (ok) (push ok puts)))
+    (casync-put! ch :c (lambda (ok) (push ok puts)))
+    ;; Simulate pre-existing queued takers alongside buffered + parked puts.
+    (dolist (_ '(1 2 3 4))
+      (let ((h (casync--make-handler (list t) (lambda (v) (push v takes)) t)))
+        (casync--set ch :takes (nconc (casync--get ch :takes) (list h)))))
+    (casync-close! ch)
+    (casync--pump (lambda () (and (= (length takes) 4) (= (length puts) 2))))
+    (list (nreverse takes) (nreverse puts))))
+
+(cort-deftest casync-alts/proper-list-p-compat
+  '((:equal
+     (let ((c1 (list 'a))
+           (c2 (list 'a 'b)))
+       (setcdr c1 c1)
+       (setcdr (cdr c2) c2)
+       (list (casync--finite-list-p nil)
+             (casync--finite-list-p '(a b c))
+             (casync--finite-list-p :atom)
+             (casync--finite-list-p '(a . b))
+             (casync--finite-list-p '(a b . c))
+             (casync--finite-list-p c1)
+             (casync--finite-list-p c2)))
+     '(t t nil nil nil nil nil))))
 
 
 (provide 'casync-tests)
