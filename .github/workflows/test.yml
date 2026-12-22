@@ -5,9 +5,13 @@ on:
   push: {branches: [master]}
   pull_request: {branches: [master]}
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
@@ -25,10 +29,10 @@ jobs:
           version: ${{ matrix.emacs_version }}
       - uses: conao3/setup-keg@v2.0.1
 
-      - name: Run tests
-        if: matrix.allow_failure != true
-        run: 'make test'
+      - name: Run lint
+        continue-on-error: ${{ matrix.allow_failure == true }}
+        run: make lint
 
-      - name: Run tests (allow failure)
-        if: matrix.allow_failure == true
-        run: 'make test || true'
+      - name: Run tests
+        continue-on-error: ${{ matrix.allow_failure == true }}
+        run: make test

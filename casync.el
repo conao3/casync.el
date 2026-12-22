@@ -23,7 +23,24 @@
 
 ;;; Commentary:
 
-;; Elisp port of clojure.core.async.
+;; Elisp port of clojure.core.async providing channels, buffers,
+;; `iter2'-backed `casync-go' blocks, `casync-alts!' and `casync-alt!'
+;; selection, `casync-thread' subprocess workers, and channel
+;; combinators (`casync-pipe', `casync-pipeline', `casync-mult',
+;; `casync-mix', `casync-pub', and related operations).
+;;
+;; Files using `casync-go', `casync-go-loop', or `casync-thread' must
+;; enable `lexical-binding: t'.
+;;
+;; Minimal usage:
+;;
+;;   (require 'casync)
+;;
+;;   (let ((ch (casync-chan)))
+;;     (casync-go
+;;       (casync->! ch 42))
+;;     (casync-<!! ch))
+;;   ;; => 42
 
 
 ;;; Code:
@@ -163,9 +180,11 @@
   nil)
 
 
-(defvar casync-error-handler #'casync--default-error-handler
+(defcustom casync-error-handler #'casync--default-error-handler
   "Function called with one argument when an unhandled error escapes.
-The argument is the error object as produced by `condition-case'.")
+The argument is the error object as produced by `condition-case'."
+  :type 'function
+  :group 'casync)
 
 (defvar casync--run-queue nil
   "FIFO list of pending thunks; the head is the next to run.")
@@ -666,13 +685,16 @@ Valid only inside the body of `casync-go'."
   `(casync--park-result (iter-yield (list :checked :alts-op ,ops (list ,@opts)))))
 
 (defmacro casync-recur (&rest vals)
-  "Recur to the enclosing `casync-go-loop' with VALS as the new bindings."
+  "Rebind the enclosing `casync-go-loop' variables to VALS and jump.
+Valid only dynamically inside `casync-go-loop' with VALS matching its
+binding count.  Implemented via `throw', so intermediate
+`unwind-protect' cleanup forms run on each iteration."
   `(throw 'casync--go-loop-recur (list ,@vals)))
 
 (defmacro casync-go-loop (bindings &rest body)
-  "Like `casync-go' wrapping a loop over BINDINGS.
-Inside BODY, call `casync-recur' in tail position to loop with new
-binding values; any other value finishes the loop and is delivered."
+  "Loop an asynchronous go block with lexical BINDINGS across BODY.
+BINDINGS is a list of (VAR INIT) pairs.  Use `casync-recur' inside BODY
+to rebind each VAR and restart the loop without growing the call stack."
   (declare (indent 1))
   (unless (casync--finite-list-p bindings)
     (error "Invalid `casync-go-loop' bindings: %S" bindings))
@@ -710,8 +732,11 @@ binding values; any other value finishes the loop and is delivered."
   "Unique marker wrapping normal `casync-go' completion values.")
 
 (defmacro casync-go (&rest body)
-  "Run BODY asynchronously as a go block.
-Return a channel that yields BODY's value and then closes."
+  "Run BODY asynchronously as a lightweight go block.
+Return a channel that receives the final value of BODY (when non-nil)
+and then closes.  Requires `lexical-binding' to be non-nil.  Parking
+operations (`casync-<!', `casync->!', `casync-alts!', `casync-alt!')
+may not appear inside nested lambdas or `unwind-protect' cleanup forms."
   (declare (indent 0))
   (let ((iter2-detect-nested-lambda-yields t))
     `(casync--run-go
@@ -1037,8 +1062,10 @@ for a put.  BINDINGS names up to two variables for result and channel."
   (casync--build-alt 'casync--alts-with-op!! clauses)))
 
 
-(defvar casync-timeout-resolution 0.01
-  "Granularity in seconds for coalescing timeout channels.")
+(defcustom casync-timeout-resolution 0.01
+  "Granularity in seconds for coalescing timeout channels."
+  :type 'number
+  :group 'casync)
 
 (defvar casync--timeouts nil
   "Deadline-sorted list of (DEADLINE . CHANNEL) pending timeouts.")
@@ -1631,11 +1658,11 @@ Optional LABEL identifies the caller form in failure diagnostics."
     ch))
 
 (defmacro casync-thread (&rest body)
-  "Run BODY in a child Emacs process, delivering its result on a channel.
-BODY must be self-contained and return a single serializable value; it
-cannot share channels, closures, or dynamic bindings with the parent.
-Closing the result channel before completion terminates the worker.
-On failure, close the channel and call `casync-error-handler'."
+  "Evaluate BODY in a subordinate Emacs process via `async-start'.
+Return a channel that receives the non-nil result and closes, or closes
+immediately on nil or error (routing errors to `casync-error-handler').
+Captured lexical values must be printable, and the child runs `emacs -Q'
+without inheriting the parent `load-path' unless passed explicitly."
   (declare (indent 0))
   (let ((label (and body
                     (let ((print-level 2)
