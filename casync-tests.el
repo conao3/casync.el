@@ -1450,6 +1450,59 @@ expands correctly, and with a fresh scheduler state."
                       (list first-mixed))))))))))
 
 
+(casync-deftest-thunk casync-ops/into-and-to-chan-sequences
+    :equal '((10 20 30 40) (10 20) [10 20 30 40] [])
+  (let ((base '(10 20)))
+    (list (casync-<!! (casync-into base (casync-to-chan! [30 40])))
+          base
+          (casync-<!! (casync-into [10 20] (casync-to-chan! [30 40])))
+          (casync-<!! (casync-into [] (casync-to-chan! nil))))))
+
+(casync-deftest-thunk casync-buffer/large-fifo-and-into
+    :equal '(t 0 nil nil)
+  (let* ((items (number-sequence 1 6000))
+         (ch (casync-chan 6000))
+         (buf (casync--get ch :buf)))
+    (dolist (x items)
+      (casync-offer! ch x))
+    (casync-close! ch)
+    (let ((out (casync-<!! (casync-into nil ch))))
+      (list (equal out items)
+            (casync-buffer-count buf)
+            (casync--get buf :head)
+            (casync--get buf :tail)))))
+
+(casync-deftest-thunk casync-timeout/zero-negative-and-monotonic-quantized-dedup
+    :equal '(t t nil nil 0 nil nil t 1)
+  (let* ((z (casync-timeout 0))
+         (neg (casync-timeout -10))
+         (z-closed (casync--get z :closed))
+         (neg-closed (casync--get neg :closed))
+         (z-val (casync-<!! z))
+         (neg-val (casync-<!! neg))
+         (pending-before casync--external-pending)
+         (timer-before casync--timeout-timer)
+         (list-before casync--timeouts)
+         (casync-timeout-resolution 0.1)
+         (fake-now 1000.010)
+         (orig-float-time (symbol-function 'float-time)))
+    (cl-letf (((symbol-function 'float-time)
+               (lambda (&optional time)
+                 (if time
+                     (funcall orig-float-time time)
+                   fake-now))))
+      (let ((t1 (casync-timeout 100)))
+        (setq fake-now 1000.015)
+        (let ((t2 (casync-timeout 100)))
+          (unwind-protect
+              (list z-closed neg-closed z-val neg-val
+                    pending-before timer-before list-before
+                    (eq t1 t2)
+                    casync--external-pending)
+            (casync-close! t1)
+            (casync-close! t2)))))))
+
+
 (provide 'casync-tests)
 
 ;;; casync-tests.el ends here

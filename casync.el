@@ -59,17 +59,17 @@
 (defun casync-buffer (n)
   "Return a fixed buffer with capacity N."
   (casync--check-positive-integer n)
-  (list 'casync--fixed :items nil :n n))
+  (list 'casync--fixed :head nil :tail nil :count 0 :n n))
 
 (defun casync-dropping-buffer (n)
   "Return a dropping buffer of size N that drops new items when full."
   (casync--check-positive-integer n)
-  (list 'casync--dropping :items nil :n n))
+  (list 'casync--dropping :head nil :tail nil :count 0 :n n))
 
 (defun casync-sliding-buffer (n)
   "Return a sliding buffer of size N that drops old items when full."
   (casync--check-positive-integer n)
-  (list 'casync--sliding :items nil :n n))
+  (list 'casync--sliding :head nil :tail nil :count 0 :n n))
 
 (defun casync-promise-buffer ()
   "Return a promise buffer holding a single value permanently."
@@ -88,6 +88,28 @@
   (unless (casync-buffer-p buffer)
     (signal 'wrong-type-argument (list 'casync-buffer-p buffer))))
 
+(defun casync--buffer-enqueue (buffer item)
+  "Append ITEM to queue BUFFER in constant time."
+  (let ((cell (list item))
+        (tail (casync--get buffer :tail)))
+    (if tail
+        (setcdr tail cell)
+      (casync--set buffer :head cell))
+    (casync--set buffer :tail cell)
+    (casync--set buffer :count (1+ (casync--get buffer :count)))))
+
+(defun casync--buffer-dequeue (buffer)
+  "Remove and return the oldest item from queue BUFFER in constant time."
+  (let ((head (casync--get buffer :head)))
+    (when (null head)
+      (error "Buffer is empty"))
+    (let ((next (cdr head)))
+      (casync--set buffer :head next)
+      (unless next
+        (casync--set buffer :tail nil))
+      (casync--set buffer :count (1- (casync--get buffer :count)))
+      (car head))))
+
 (defun casync-unblocking-buffer-p (buffer)
   "Return non-nil when adding to BUFFER never blocks."
   (casync--check-buffer buffer)
@@ -98,13 +120,13 @@
   (casync--check-buffer buffer)
   (if (eq (car buffer) 'casync--promise)
       (if (casync--get buffer :set) 1 0)
-    (length (casync--get buffer :items))))
+    (casync--get buffer :count)))
 
 (defun casync-buffer-full-p (buffer)
   "Return non-nil when BUFFER cannot accept more items without blocking."
   (casync--check-buffer buffer)
   (and (eq (car buffer) 'casync--fixed)
-       (>= (length (casync--get buffer :items))
+       (>= (casync--get buffer :count)
            (casync--get buffer :n))))
 
 (defun casync-buffer-add! (buffer item)
@@ -114,14 +136,14 @@
     ('casync--fixed
      (when (casync-buffer-full-p buffer)
        (error "Buffer is full"))
-     (casync--set buffer :items (append (casync--get buffer :items) (list item))))
+     (casync--buffer-enqueue buffer item))
     ('casync--dropping
-     (when (< (length (casync--get buffer :items)) (casync--get buffer :n))
-       (casync--set buffer :items (append (casync--get buffer :items) (list item)))))
+     (when (< (casync--get buffer :count) (casync--get buffer :n))
+       (casync--buffer-enqueue buffer item)))
     ('casync--sliding
-     (casync--set buffer :items (append (casync--get buffer :items) (list item)))
-     (when (> (length (casync--get buffer :items)) (casync--get buffer :n))
-       (casync--set buffer :items (cdr (casync--get buffer :items)))))
+     (casync--buffer-enqueue buffer item)
+     (when (> (casync--get buffer :count) (casync--get buffer :n))
+       (casync--buffer-dequeue buffer)))
     ('casync--promise
      (unless (casync--get buffer :set)
        (casync--set buffer :value item)
@@ -133,11 +155,7 @@
   (casync--check-buffer buffer)
   (if (eq (car buffer) 'casync--promise)
       (casync--get buffer :value)
-    (let ((items (casync--get buffer :items)))
-      (when (null items)
-        (error "Buffer is empty"))
-      (casync--set buffer :items (cdr items))
-      (car items))))
+    (casync--buffer-dequeue buffer)))
 
 (defun casync-buffer-close! (buffer)
   "Notify BUFFER that its channel is closing.  Return nil."
@@ -1023,19 +1041,32 @@ for a put.  BINDINGS names up to two variables for result and channel."
   "Granularity in seconds for coalescing timeout channels.")
 
 (defvar casync--timeouts nil
-  "List of (DEADLINE . CHANNEL) pending timeouts, DEADLINE a `float-time'.")
+  "Deadline-sorted list of (DEADLINE . CHANNEL) pending timeouts.")
 
 (defvar casync--timeout-timer nil
   "The single Emacs timer scheduled for the soonest pending timeout.")
 
+(defun casync--timeout-insert (entry)
+  "Insert (DEADLINE . CHANNEL) ENTRY into `casync--timeouts' in ascending order."
+  (let ((deadline (car entry)))
+    (if (or (null casync--timeouts)
+            (< deadline (caar casync--timeouts)))
+        (setq casync--timeouts (cons entry casync--timeouts))
+      (let ((prev casync--timeouts))
+        (while (and (cdr prev) (<= (caadr prev) deadline))
+          (setq prev (cdr prev)))
+        (setcdr prev (cons entry (cdr prev)))))))
+
 (defun casync--timeout-reuse (deadline)
-  "Return a pending timeout channel due within resolution of DEADLINE."
-  (let ((found nil))
-    (dolist (entry casync--timeouts found)
-      (when (and (not found)
-                 (>= (car entry) deadline)
-                 (<= (- (car entry) deadline) casync-timeout-resolution))
-        (setq found (cdr entry))))))
+  "Return a pending timeout channel coalescing with quantized DEADLINE."
+  (let ((limit (+ deadline casync-timeout-resolution 1e-9))
+        (rest casync--timeouts)
+        (found nil))
+    (while (and rest (not found) (<= (caar rest) limit))
+      (when (>= (caar rest) deadline)
+        (setq found (cdar rest)))
+      (setq rest (cdr rest)))
+    found))
 
 (defun casync--timeout-reschedule ()
   "Schedule the single timeout timer for the soonest pending deadline."
@@ -1043,7 +1074,7 @@ for a put.  BINDINGS names up to two variables for result and channel."
     (cancel-timer casync--timeout-timer)
     (setq casync--timeout-timer nil))
   (when casync--timeouts
-    (let ((soonest (apply #'min (mapcar #'car casync--timeouts))))
+    (let ((soonest (caar casync--timeouts)))
       (setq casync--timeout-timer
             (run-at-time (max 0 (- soonest (float-time))) nil
                          #'casync--timeout-fire)))))
@@ -1053,37 +1084,43 @@ for a put.  BINDINGS names up to two variables for result and channel."
   (setq casync--timeout-timer nil)
   (let ((now (float-time))
         (due nil))
-    (setq casync--timeouts
-          (cl-remove-if (lambda (entry)
-                          (when (<= (car entry) now)
-                            (push entry due)
-                            t))
-                        casync--timeouts))
-    (dolist (entry (sort due (lambda (a b) (< (car a) (car b)))))
+    (while (and casync--timeouts (<= (caar casync--timeouts) now))
+      (push (pop casync--timeouts) due))
+    (dolist (entry (nreverse due))
       (cl-decf casync--external-pending)
       (casync-close! (cdr entry)))
     (casync--timeout-reschedule)))
 
 (defun casync-timeout (msecs)
   "Return a channel that closes after MSECS milliseconds.
+When MSECS is zero or negative, return an already-closed channel.
 Nearby deadlines may share a channel.  Closing that channel early
 cancels the timer for all its takers."
   (unless (numberp msecs)
     (signal 'wrong-type-argument (list 'numberp msecs)))
-  (let ((deadline (+ (float-time) (/ msecs 1000.0))))
-    (or (casync--timeout-reuse deadline)
-        (let ((ch (casync-chan)))
-          (push (cons deadline ch) casync--timeouts)
-          (setq casync--external-pending (1+ casync--external-pending))
-          (casync--set ch :on-close
-                       (lambda ()
-                         (let ((entry (rassq ch casync--timeouts)))
-                           (when entry
-                             (setq casync--timeouts (delq entry casync--timeouts))
-                             (cl-decf casync--external-pending)
-                             (casync--timeout-reschedule)))))
-          (casync--timeout-reschedule)
-          ch))))
+  (if (<= msecs 0)
+      (let ((ch (casync-chan)))
+        (casync-close! ch)
+        ch)
+    (let* ((res casync-timeout-resolution)
+           (raw (+ (float-time) (/ msecs 1000.0)))
+           (deadline (if (> res 0)
+                         (* (ceiling (/ raw res)) (float res))
+                       raw)))
+      (or (and (> res 0) (casync--timeout-reuse deadline))
+          (let ((ch (casync-chan)))
+            (casync--timeout-insert (cons deadline ch))
+            (setq casync--external-pending (1+ casync--external-pending))
+            (casync--set ch :on-close
+                         (lambda ()
+                           (let ((entry (rassq ch casync--timeouts)))
+                             (when entry
+                               (setq casync--timeouts
+                                     (delq entry casync--timeouts))
+                               (cl-decf casync--external-pending)
+                               (casync--timeout-reschedule)))))
+            (casync--timeout-reschedule)
+            ch)))))
 
 
 (defun casync-reduced (value)
@@ -1099,17 +1136,21 @@ cancels the timer for all its takers."
   (casync--get object :value))
 
 (cl-defun casync-onto-chan! (ch coll &optional (close t))
-  "Put each element of COLL on CH, then close CH unless CLOSE is nil.
+  "Put each element of sequence COLL on CH, then close CH unless CLOSE is nil.
 Stop early if CH closes during transfer.  Return a channel that closes
 when the transfer finishes."
   (casync--check-channel ch)
-  (casync-go
-    (let ((open t)
-          (rest coll))
-      (while (and open rest)
-        (setq open (casync->! ch (pop rest))))
-      (when (and open close)
-        (casync-close! ch)))))
+  (unless (and (sequencep coll)
+               (or (not (listp coll)) (casync--finite-list-p coll)))
+    (signal 'wrong-type-argument (list 'sequencep coll)))
+  (let ((items (if (listp coll) coll (append coll nil))))
+    (casync-go
+      (let ((open t)
+            (rest items))
+        (while (and open rest)
+          (setq open (casync->! ch (pop rest))))
+        (when (and open close)
+          (casync-close! ch))))))
 
 (defun casync-to-chan! (coll &optional buffer)
   "Return a channel that delivers each element of COLL and then closes.
@@ -1148,9 +1189,21 @@ result stops the reduction early."
             (casync-recur acc2)))))))
 
 (defun casync-into (coll ch)
-  "Collect all values from CH into COLL and return a channel with the result."
+  "Collect all values from CH into sequence COLL (a list or vector).
+Return a channel delivering the resulting collection."
   (casync--check-channel ch)
-  (casync-reduce (lambda (acc x) (append acc (list x))) coll ch))
+  (unless (or (vectorp coll) (casync--finite-list-p coll))
+    (signal 'wrong-type-argument (list 'sequencep coll)))
+  (casync-go
+    (let ((acc nil)
+          v)
+      (while (setq v (casync-<! ch))
+        (push v acc))
+      (setq acc (nreverse acc))
+      (cond
+       ((vectorp coll) (vconcat coll acc))
+       (coll (append coll acc))
+       (t acc)))))
 
 (cl-defun casync-take (n ch &optional buffer)
   "Return a channel of the first N values from CH, then closed.
