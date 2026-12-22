@@ -1193,6 +1193,57 @@ expands correctly, and with a fresh scheduler state."
     (:cort-error error (casync-test-fresh (casync-alts!! (list (casync-chan)) :priority)))))
 
 
+(casync-deftest-thunk casync-thread/password-and-stdout-noise-and-async-send
+    :equal '(:clean-result 0)
+  (let* ((ch (casync-thread
+               (princ "Password: \n")
+               (princ "unbalanced ( #<broken\n")
+               (async-send :progress 50)
+               :clean-result))
+         (val (casync-<!! ch)))
+    (list val casync--external-pending)))
+
+(casync-deftest-thunk casync-thread/abnormal-exits-and-unreadable-closure-cleanup
+    :equal '((nil nil nil nil)
+             (casync-test-worker-err :code 7)
+             t t 4 0 nil nil)
+  (let ((before-bufs (buffer-list))
+        (before-procs (process-list))
+        (errors nil))
+    (let ((casync-error-handler (lambda (err) (push err errors))))
+      (let* ((captured-buf (current-buffer))
+             (c-exit (casync-thread (kill-emacs 1)))
+             (c-sig (casync-thread (signal-process (emacs-pid) 9)))
+             (c-custom (casync-thread
+                         (define-error 'casync-test-worker-err "Worker custom")
+                         (signal 'casync-test-worker-err '(:code 7))))
+             (c-unreadable (casync-thread (buffer-name captured-buf)))
+             (vals (list (casync-<!! c-exit)
+                         (casync-<!! c-sig)
+                         (casync-<!! c-custom)
+                         (casync-<!! c-unreadable))))
+        (casync--pump (lambda () (= (length errors) 4)) 2)
+        (let* ((custom-err (assq 'casync-test-worker-err errors))
+               (rendered (mapconcat (lambda (e) (format "%S" e)) errors "\n"))
+               (leaked-bufs
+                (cl-remove-if-not
+                 (lambda (b)
+                   (string-prefix-p "*emacs" (buffer-name b)))
+                 (cl-set-difference (buffer-list) before-bufs :test #'eq)))
+               (leaked-procs
+                (cl-remove-if-not
+                 #'process-live-p
+                 (cl-set-difference (process-list) before-procs :test #'eq))))
+          (list vals
+                custom-err
+                (not (null (string-match-p "kill-emacs" rendered)))
+                (not (null (string-match-p "buffer-name" rendered)))
+                (length errors)
+                casync--external-pending
+                leaked-bufs
+                leaked-procs))))))
+
+
 (provide 'casync-tests)
 
 ;;; casync-tests.el ends here

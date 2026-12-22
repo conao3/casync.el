@@ -1406,24 +1406,59 @@ BUFFER is passed to `casync-chan'."
     (casync-tap (cdr entry) ch close)
     ch))
 
-(defun casync--thread-call (fn)
-  "Run FN in a child Emacs process and return a channel with its result."
+(defun casync--annotate-worker-error (err label)
+  "Attach `casync-thread' LABEL to standard `error' signal ERR."
+  (if (and label (eq (car-safe err) 'error) (stringp (cadr err)))
+      (list 'error (format "%s (in casync-thread %s)" (cadr err) label))
+    err))
+
+(defun casync--thread-call (fn &optional label)
+  "Run FN in a child Emacs process and return a channel with its result.
+Optional LABEL identifies the caller form in failure diagnostics."
+  (casync--check-function fn)
   (let* ((ch (casync-chan 1))
+         (context (if label (format " (in casync-thread %s)" label) ""))
+         (reading-result nil)
          (result nil)
-         ;; The async sentinel reads the last expression from the child.
-         ;; Validate the wrapper so a log message cannot become the result.
-         (proc (async-start
-                `(lambda () (cons 'casync--worker-result (funcall ',fn)))
-                (lambda (value) (setq result value))))
-         (buffer (process-buffer proc))
+         (before-procs (process-list))
+         (before-bufs (buffer-list))
+         (proc (let ((async-prompt-for-password nil)
+                     (async-process-noquery-on-exit t))
+                 (async-start
+                  `(lambda ()
+                     (let ((payload
+                            (condition-case-unless-debug err
+                                (list 'casync--worker-result 'ok (funcall ',fn))
+                              (error
+                               (list 'casync--worker-result 'err err)))))
+                       (let (print-level
+                             print-length
+                             (print-escape-nonascii t)
+                             (print-circle t)
+                             (print-symbols-bare t))
+                         (cons 'casync--worker-b64
+                               (base64-encode-string
+                                (encode-coding-string (prin1-to-string payload)
+                                                      'utf-8-emacs-unix)
+                                t)))))
+                  (lambda (value)
+                    (when reading-result
+                      (setq result value))))))
+         (worker-procs (cl-set-difference (process-list) before-procs :test #'eq))
+         (worker-bufs (cl-set-difference (buffer-list) before-bufs :test #'eq))
          (sentinel (process-sentinel proc)))
     (cl-incf casync--external-pending)
     (casync--set ch :on-close
                  (lambda ()
                    (cl-decf casync--external-pending)
-                   (set-process-sentinel proc #'ignore)
-                   (when (process-live-p proc) (delete-process proc))
-                   (when (buffer-live-p buffer) (kill-buffer buffer))))
+                   (dolist (p worker-procs)
+                     (set-process-filter p nil)
+                     (set-process-sentinel p #'ignore)
+                     (when (process-live-p p)
+                       (delete-process p)))
+                   (dolist (b worker-bufs)
+                     (when (buffer-live-p b)
+                       (kill-buffer b)))))
     (set-process-sentinel
      proc
      (lambda (child event)
@@ -1435,11 +1470,33 @@ BUFFER is passed to `casync-chan'."
                      (unless (and (eq (process-status child) 'exit)
                                   (zerop (process-exit-status child)))
                        (error "Casync worker %s" (string-trim event)))
-                     (funcall sentinel child event)
-                     (unless (eq (car-safe result) 'casync--worker-result)
+                     (setq reading-result t)
+                     (unwind-protect
+                         (funcall sentinel child event)
+                       (setq reading-result nil))
+                     (unless (and (eq (car-safe result) 'casync--worker-b64)
+                                  (stringp (cdr result)))
                        (error "Casync worker returned no result"))
-                     (when (cdr result) (casync-offer! ch (cdr result))))
-                 (error (setq failure err)))
+                     (let* ((decoded (decode-coding-string
+                                      (base64-decode-string (cdr result))
+                                      'utf-8-emacs-unix))
+                            (payload (car (read-from-string decoded))))
+                       (pcase payload
+                         (`(casync--worker-result ok ,val)
+                          (when val
+                            (casync-offer! ch val)))
+                         (`(casync--worker-result err ,worker-err)
+                          (setq failure
+                                (casync--annotate-worker-error worker-err label)))
+                         (_
+                          (error "Casync worker returned malformed payload")))))
+                 (error
+                  (setq failure
+                        (if (eq (car-safe err) 'error)
+                            (casync--annotate-worker-error err label)
+                          (list 'error
+                                (format "Casync worker%s: %s"
+                                        context (error-message-string err)))))))
              (casync-close! ch))
            (when failure
              (casync--dispatch (lambda () (casync--handle-error failure))))))))
@@ -1452,7 +1509,12 @@ cannot share channels, closures, or dynamic bindings with the parent.
 Closing the result channel before completion terminates the worker.
 On failure, close the channel and call `casync-error-handler'."
   (declare (indent 0))
-  `(casync--thread-call (lambda () ,@body)))
+  (let ((label (and body
+                    (let ((print-level 2)
+                          (print-length 3)
+                          (print-circle t))
+                      (prin1-to-string (car body))))))
+    `(casync--thread-call (lambda () ,@body) ,label)))
 
 (cl-defun casync-pipeline-async (n to af from &optional (close t))
   "Take values from FROM, apply async AF with parallelism N, put on TO in order.
