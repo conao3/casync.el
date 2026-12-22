@@ -30,14 +30,31 @@
 
 
 (defmacro casync-test-fresh (&rest body)
-  "Evaluate BODY with a fresh scheduler state."
+  "Evaluate BODY with a fresh, isolated scheduler state."
   `(let ((casync--run-queue nil)
          (casync--run-queue-tail nil)
+         (casync--draining nil)
+         (casync--pumping nil)
+         (casync--in-go nil)
+         (casync--park-failure nil)
          (casync--external-pending 0)
          (casync--timer nil)
          (casync--timeouts nil)
-         (casync--timeout-timer nil))
-     ,@body))
+         (casync--timeout-timer nil)
+         (casync-error-handler #'casync--default-error-handler))
+     (unwind-protect
+         (progn ,@body)
+       (dolist (entry (copy-sequence casync--timeouts))
+         (ignore-errors (casync-close! (cdr entry))))
+       (setq casync--timeouts nil
+             casync--run-queue nil
+             casync--run-queue-tail nil)
+       (when (timerp casync--timer)
+         (cancel-timer casync--timer)
+         (setq casync--timer nil))
+       (when (timerp casync--timeout-timer)
+         (cancel-timer casync--timeout-timer)
+         (setq casync--timeout-timer nil)))))
 
 (defmacro casync-deftest-thunk (name op expect &rest body)
   "Define cort test NAME comparing the result of BODY to EXPECT with OP.
@@ -982,6 +999,20 @@ expands correctly, and with a fresh scheduler state."
     (:eq (casync-unblocking-buffer-p (casync-promise-buffer)) t)))
 
 
-;; (provide 'casync-tests)
+(casync-deftest-thunk casync-scheduler/test-fresh-cleans-timers-and-state
+    :equal '(0 0 t)
+  (casync-test-fresh
+   (setq casync-error-handler #'ignore)
+   (let ((tm (casync-timeout 10000)))
+     (casync-go (casync-<! tm))
+     (casync--dispatch #'ignore)))
+  (list (cl-count-if (lambda (tm) (eq (timer--function tm) #'casync--drain-timer))
+                     timer-list)
+        (cl-count-if (lambda (tm) (eq (timer--function tm) #'casync--timeout-fire))
+                     timer-list)
+        (eq casync-error-handler #'casync--default-error-handler)))
+
+
+(provide 'casync-tests)
 
 ;;; casync-tests.el ends here
