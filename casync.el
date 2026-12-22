@@ -1100,13 +1100,16 @@ cancels the timer for all its takers."
 
 (cl-defun casync-onto-chan! (ch coll &optional (close t))
   "Put each element of COLL on CH, then close CH unless CLOSE is nil.
-Return a channel that closes when the transfer finishes."
+Stop early if CH closes during transfer.  Return a channel that closes
+when the transfer finishes."
   (casync--check-channel ch)
   (casync-go
-    (dolist (x coll)
-      (casync->! ch x))
-    (when close
-      (casync-close! ch))))
+    (let ((open t)
+          (rest coll))
+      (while (and open rest)
+        (setq open (casync->! ch (pop rest))))
+      (when (and open close)
+        (casync-close! ch)))))
 
 (defun casync-to-chan! (coll &optional buffer)
   "Return a channel that delivers each element of COLL and then closes.
@@ -1117,15 +1120,16 @@ BUFFER is passed to `casync-chan'."
 
 (cl-defun casync-pipe (from to &optional (close t))
   "Copy values from channel FROM to channel TO.
-Close TO when FROM closes unless CLOSE is nil.  Return TO."
+Stop if TO closes.  Close TO when FROM closes unless CLOSE is nil.
+Return TO."
   (casync--check-channel from)
   (casync--check-channel to)
   (casync-go-loop ()
     (let ((v (casync-<! from)))
       (if (null v)
           (when close (casync-close! to))
-        (casync->! to v)
-        (casync-recur))))
+        (when (casync->! to v)
+          (casync-recur)))))
   to)
 
 (defun casync-reduce (f init ch)
@@ -1161,8 +1165,10 @@ BUFFER is passed to `casync-chan'."
         (let ((v (casync-<! ch)))
           (if (null v)
               (casync-close! out)
-            (casync->! out v)
-            (casync-recur (1+ i))))))
+            (when (casync->! out v)
+              (if (>= (1+ i) n)
+                  (casync-close! out)
+                (casync-recur (1+ i))))))))
     out))
 
 (cl-defun casync-merge (chans &optional buffer)
@@ -1181,23 +1187,27 @@ BUFFER is passed to `casync-chan'."
                (ch (nth 1 res)))
           (if (null v)
               (casync-recur (cl-remove ch cs :test #'eq))
-            (casync->! out v)
-            (casync-recur cs)))))
+            (when (casync->! out v)
+              (casync-recur cs))))))
     out))
 
 (cl-defun casync-split (pred ch &optional true-buffer false-buffer)
   "Split CH by PRED into two channels (TRUE-CH FALSE-CH).
-TRUE-BUFFER and FALSE-BUFFER are passed to `casync-chan'."
+TRUE-BUFFER and FALSE-BUFFER are passed to `casync-chan'.  If PRED
+signals, close both outputs and report through `casync-error-handler'."
   (casync--check-function pred)
   (casync--check-channel ch)
   (let ((tc (casync-chan true-buffer))
         (fc (casync-chan false-buffer)))
-    (casync-go-loop ()
-      (let ((v (casync-<! ch)))
-        (if (null v)
-            (progn (casync-close! tc) (casync-close! fc))
-          (casync->! (if (funcall pred v) tc fc) v)
-          (casync-recur))))
+    (casync-go
+      (unwind-protect
+          (let (v)
+            (while (and (not (and (casync--get tc :closed)
+                                  (casync--get fc :closed)))
+                        (setq v (casync-<! ch)))
+              (casync->! (if (funcall pred v) tc fc) v)))
+        (casync-close! tc)
+        (casync-close! fc)))
     (list tc fc)))
 
 (cl-defun casync-unique (ch &optional buffer)
@@ -1211,8 +1221,8 @@ BUFFER is passed to `casync-chan'."
             (casync-close! out)
           (if (equal v last)
               (casync-recur last)
-            (casync->! out v)
-            (casync-recur v)))))
+            (when (casync->! out v)
+              (casync-recur v))))))
     out))
 
 (defun casync-keep (f ch &optional buffer)
@@ -1257,27 +1267,35 @@ A trailing partial group is delivered.  BUFFER is passed to `casync-chan'."
           (let ((b (cons v batch))
                 (c (1+ cnt)))
             (if (>= c n)
-                (progn (casync->! out (nreverse b)) (casync-recur nil 0))
+                (when (casync->! out (nreverse b))
+                  (casync-recur nil 0))
               (casync-recur b c))))))
     out))
 
 (cl-defun casync-partition-by (f ch &optional buffer)
   "Return a channel of groups of consecutive values from CH with equal (F value).
-BUFFER is passed to `casync-chan'."
+BUFFER is passed to `casync-chan'.  If F signals, close the output and
+report through `casync-error-handler'."
   (casync--check-function f)
   (casync--check-channel ch)
   (let ((out (casync-chan buffer)))
-    (casync-go-loop ((batch nil) (last nil))
-      (let ((v (casync-<! ch)))
-        (if (null v)
-            (progn
-              (when batch (casync->! out (nreverse batch)))
-              (casync-close! out))
-          (let ((fv (funcall f v)))
-            (if (or (null batch) (equal fv last))
-                (casync-recur (cons v batch) fv)
-              (casync->! out (nreverse batch))
-              (casync-recur (list v) fv))))))
+    (casync-go
+      (unwind-protect
+          (let ((open t)
+                (batch nil)
+                (last nil)
+                v)
+            (while (and open (setq v (casync-<! ch)))
+              (let ((fv (funcall f v)))
+                (if (or (null batch) (equal fv last))
+                    (setq batch (cons v batch)
+                          last fv)
+                  (setq open (casync->! out (nreverse batch))
+                        batch (list v)
+                        last fv))))
+            (when (and open batch)
+              (casync->! out (nreverse batch))))
+        (casync-close! out)))
     out))
 
 (defun casync--mult-p (object)
@@ -1296,11 +1314,12 @@ BUFFER is passed to `casync-chan'."
     (casync-go-loop ()
       (let ((v (casync-<! ch)))
         (if (null v)
-            (dolist (tap (casync--get m :taps))
+            (dolist (tap (copy-sequence (casync--get m :taps)))
               (when (cdr tap)
                 (casync-close! (car tap))))
           (dolist (tap (copy-sequence (casync--get m :taps)))
-            (casync->! (car tap) v))
+            (unless (casync->! (car tap) v)
+              (casync-untap m (car tap))))
           (casync-recur))))
     m))
 
@@ -1317,6 +1336,12 @@ BUFFER is passed to `casync-chan'."
   (casync--check-channel ch)
   (casync--set m :taps
                (cl-remove ch (casync--get m :taps) :key #'car :test #'eq))
+  m)
+
+(defun casync-untap-all (m)
+  "Remove all taps from mult M.  Return M."
+  (casync--check-mult m)
+  (casync--set m :taps nil)
   m)
 
 (defun casync--mix-p (object)
@@ -1336,18 +1361,20 @@ BUFFER is passed to `casync-chan'."
                  :ins nil
                  :change (casync-chan (casync-sliding-buffer 1)))))
     (casync-go-loop ()
-      (let ((ins (casync--get m :ins)))
-        (if (null ins)
-            (progn (casync-<! (casync--get m :change)) (casync-recur))
-          (let* ((res (casync-alts! (cons (casync--get m :change) ins)))
-                 (v (nth 0 res))
-                 (ch (nth 1 res)))
-            (cond
-             ((eq ch (casync--get m :change)) (casync-recur))
-             ((null v)
-              (casync--set m :ins (cl-remove ch (casync--get m :ins) :test #'eq))
-              (casync-recur))
-             (t (casync->! (casync--get m :out) v) (casync-recur)))))))
+      (unless (casync--get out :closed)
+        (let ((ins (casync--get m :ins)))
+          (if (null ins)
+              (progn (casync-<! (casync--get m :change)) (casync-recur))
+            (let* ((res (casync-alts! (cons (casync--get m :change) ins)))
+                   (v (nth 0 res))
+                   (ch (nth 1 res)))
+              (cond
+               ((eq ch (casync--get m :change)) (casync-recur))
+               ((null v)
+                (casync--set m :ins (cl-remove ch (casync--get m :ins) :test #'eq))
+                (casync-recur))
+               ((casync->! out v)
+                (casync-recur))))))))
     m))
 
 (defun casync-admix (m ch)
@@ -1366,6 +1393,13 @@ BUFFER is passed to `casync-chan'."
   (casync-put! (casync--get m :change) t #'ignore)
   m)
 
+(defun casync-unmix-all (m)
+  "Remove all input channels from mix M.  Return M."
+  (casync--check-mix m)
+  (casync--set m :ins nil)
+  (casync-put! (casync--get m :change) t #'ignore)
+  m)
+
 (defun casync--pub-p (object)
   "Return non-nil when OBJECT is a casync pub."
   (eq (car-safe object) 'casync--pub))
@@ -1375,23 +1409,30 @@ BUFFER is passed to `casync-chan'."
   (unless (casync--pub-p p)
     (signal 'wrong-type-argument (list 'casync--pub-p p))))
 
-(defun casync-pub (ch topic-fn)
-  "Return a pub that routes values of CH by TOPIC-FN to subscribers."
+(defun casync-pub (ch topic-fn &optional buf-fn)
+  "Return a pub that routes values of CH by TOPIC-FN to subscribers.
+When BUF-FN is non-nil, call (BUF-FN TOPIC) to obtain the buffer or
+size for each subscribed topic's internal channel."
   (casync--check-channel ch)
   (casync--check-function topic-fn)
+  (when buf-fn
+    (casync--check-function buf-fn))
   (let ((p (list 'casync--pub
                  :ch ch
                  :topic-fn topic-fn
+                 :buf-fn buf-fn
                  :mults (make-hash-table :test 'equal))))
-    (casync-go-loop ()
-      (let ((v (casync-<! ch)))
-        (if (null v)
-            (maphash (lambda (_topic entry) (casync-close! (car entry)))
-                     (casync--get p :mults))
-          (let ((entry (gethash (funcall topic-fn v) (casync--get p :mults))))
-            (when entry
-              (casync->! (car entry) v))
-            (casync-recur)))))
+    (casync-go
+      (unwind-protect
+          (let (v)
+            (while (setq v (casync-<! ch))
+              (let* ((topic (funcall topic-fn v))
+                     (entry (gethash topic (casync--get p :mults))))
+                (when entry
+                  (unless (casync->! (car entry) v)
+                    (remhash topic (casync--get p :mults)))))))
+        (maphash (lambda (_topic entry) (casync-close! (car entry)))
+                 (casync--get p :mults))))
     p))
 
 (cl-defun casync-sub (p topic ch &optional (close t))
@@ -1400,11 +1441,44 @@ BUFFER is passed to `casync-chan'."
   (casync--check-channel ch)
   (let ((entry (gethash topic (casync--get p :mults))))
     (unless entry
-      (let ((src (casync-chan)))
+      (let* ((buf-fn (casync--get p :buf-fn))
+             (src (casync-chan (when buf-fn (funcall buf-fn topic)))))
         (setq entry (cons src (casync-mult src)))
         (puthash topic entry (casync--get p :mults))))
     (casync-tap (cdr entry) ch close)
     ch))
+
+(defun casync-unsub (p topic ch)
+  "Unsubscribe CH from TOPIC of pub P.  Return P."
+  (casync--check-pub p)
+  (casync--check-channel ch)
+  (let* ((mults (casync--get p :mults))
+         (entry (gethash topic mults)))
+    (when entry
+      (casync-untap (cdr entry) ch)
+      (when (null (casync--get (cdr entry) :taps))
+        (remhash topic mults)
+        (casync-close! (car entry)))))
+  p)
+
+(cl-defun casync-unsub-all (p &optional (topic nil topic-supplied-p))
+  "Unsubscribe all channels from pub P, or only from TOPIC when supplied.
+Return P."
+  (casync--check-pub p)
+  (let ((mults (casync--get p :mults)))
+    (if topic-supplied-p
+        (let ((entry (gethash topic mults)))
+          (when entry
+            (casync-untap-all (cdr entry))
+            (remhash topic mults)
+            (casync-close! (car entry))))
+      (let ((entries nil))
+        (maphash (lambda (_k entry) (push entry entries)) mults)
+        (clrhash mults)
+        (dolist (entry entries)
+          (casync-untap-all (cdr entry))
+          (casync-close! (car entry))))))
+  p)
 
 (defun casync--annotate-worker-error (err label)
   "Attach `casync-thread' LABEL to standard `error' signal ERR."
@@ -1519,7 +1593,8 @@ On failure, close the channel and call `casync-error-handler'."
 (cl-defun casync-pipeline-async (n to af from &optional (close t))
   "Take values from FROM, apply async AF with parallelism N, put on TO in order.
 AF is called as (AF INPUT RESULT-CH) and must put results on RESULT-CH and
-close it.  Close TO when FROM is exhausted unless CLOSE is nil.  Return TO."
+close it.  Stop consuming FROM if TO closes.  Close TO when FROM is
+exhausted unless CLOSE is nil.  Return TO."
   (casync--check-positive-integer n)
   (casync--check-channel to)
   (casync--check-function af)
@@ -1528,27 +1603,40 @@ close it.  Close TO when FROM is exhausted unless CLOSE is nil.  Return TO."
         (permits (casync-chan n)))
     (dotimes (_ n) (casync-offer! permits t))
     (casync-go-loop ()
-      (let ((input (casync-<! from)))
-        (if (null input)
+      (if (or (casync--get to :closed)
+              (null (casync-<! permits)))
+          (casync-close! results)
+        (if (casync--get to :closed)
             (casync-close! results)
-          (casync-<! permits)
-          (let ((rc (casync-chan 1)))
-            (condition-case err
-                (funcall af input rc)
-              (error
-               (casync-close! rc)
-               (casync--handle-error err)))
-            (casync->! results rc)
-            (casync-recur)))))
+          (let ((input (casync-<! from)))
+            (if (null input)
+                (casync-close! results)
+              (let ((rc (casync-chan 1)))
+                (condition-case err
+                    (funcall af input rc)
+                  (error
+                   (casync-close! rc)
+                   (casync--handle-error err)))
+                (if (casync->! results rc)
+                    (casync-recur)
+                  (casync-close! rc))))))))
     (casync-go-loop ()
       (let ((rc (casync-<! results)))
         (if (null rc)
             (when close (casync-close! to))
-          (let ((v nil))
-            (while (setq v (casync-<! rc))
-              (casync->! to v)))
-          (casync-offer! permits t)
-          (casync-recur))))
+          (let ((open t)
+                (v nil))
+            (while (and open (setq v (casync-<! rc)))
+              (setq open (casync->! to v)))
+            (if open
+                (progn
+                  (casync-offer! permits t)
+                  (casync-recur))
+              (casync-close! rc)
+              (casync-close! permits)
+              (casync-close! results)
+              (while (setq rc (casync-poll! results))
+                (casync-close! rc)))))))
     to))
 
 (cl-defun casync-pipeline (n to f from &optional (close t))

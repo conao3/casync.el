@@ -1244,6 +1244,212 @@ expands correctly, and with a fresh scheduler state."
                 leaked-procs))))))
 
 
+(defun casync-test--make-filled-chan (items)
+  "Return an open buffered channel preloaded with ITEMS."
+  (let ((ch (casync-chan (max 1 (length items)))))
+    (dolist (x items)
+      (casync-offer! ch x))
+    ch))
+
+(defun casync-test--settle ()
+  "Drain all currently scheduled thunks."
+  (while casync--run-queue
+    (casync--run-pending)))
+
+(casync-deftest-thunk casync-ops/downstream-close-stops-upstream
+    :equal '(t t t t t t t t t t)
+  (let ((results nil))
+    ;; onto-chan!
+    (let ((dst (casync-chan)))
+      (casync-close! dst)
+      (let ((done (casync-onto-chan! dst '(1 2 3))))
+        (casync-<!! done)
+        (push (null (casync-poll! dst)) results)))
+    ;; pipe
+    (let ((src (casync-test--make-filled-chan '(1 2 3 4 5)))
+          (out (casync-chan)))
+      (casync-pipe src out)
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; take
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5)))
+           (out (casync-take 4 src)))
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; merge
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5)))
+           (out (casync-merge (list src))))
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; split
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5 6)))
+           (parts (casync-split #'cl-evenp src)))
+      (casync-close! (nth 0 parts))
+      (casync-close! (nth 1 parts))
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; unique
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5)))
+           (out (casync-unique src)))
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; partition
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5 6)))
+           (out (casync-partition 2 src)))
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; partition-by
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5 6)))
+           (out (casync-partition-by #'identity src)))
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; mix
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5)))
+           (out (casync-chan))
+           (mx (casync-mix out)))
+      (casync-admix mx src)
+      (casync-<!! out)
+      (casync-close! out)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    ;; pipeline-async
+    (let* ((src (casync-test--make-filled-chan '(1 2 3 4 5)))
+           (to (casync-chan)))
+      (casync-pipeline-async
+       1 to
+       (lambda (v rc)
+         (casync-go
+           (casync->! rc v)
+           (casync-close! rc)))
+       src)
+      (casync-<!! to)
+      (casync-close! to)
+      (casync-test--settle)
+      (push (not (null (casync-poll! src))) results))
+    (nreverse results)))
+
+(casync-deftest-thunk casync-ops/user-fn-error-closes-outputs
+    :equal '(((2) nil 1) (((1)) 1) (((:a . 1)) 1))
+  (let (split-res part-res pub-res)
+    ;; split
+    (let ((errs 0))
+      (let ((casync-error-handler (lambda (_e) (cl-incf errs))))
+        (let ((parts (casync-split
+                      (lambda (x)
+                        (if (eq x :boom) (error "Split boom") (cl-evenp x)))
+                      (casync-to-chan! '(2 :boom 4)) 2 2)))
+          (setq split-res
+                (list (casync-<!! (casync-into nil (nth 0 parts)))
+                      (casync-<!! (casync-into nil (nth 1 parts)))
+                      errs)))))
+    ;; partition-by
+    (let ((errs 0))
+      (let ((casync-error-handler (lambda (_e) (cl-incf errs))))
+        (let ((out (casync-partition-by
+                    (lambda (x)
+                      (if (eq x :boom) (error "Partition-by boom") x))
+                    (casync-to-chan! '(1 2 :boom 3)) 2)))
+          (setq part-res
+                (list (casync-<!! (casync-into nil out))
+                      errs)))))
+    ;; pub
+    (let ((errs 0))
+      (let ((casync-error-handler (lambda (_e) (cl-incf errs))))
+        (let* ((src (casync-chan 4))
+               (p (casync-pub
+                   src
+                   (lambda (x)
+                     (if (eq (car x) :boom) (error "Pub boom") (car x)))))
+               (sub (casync-sub p :a (casync-chan 4))))
+          (casync-onto-chan! src '((:a . 1) (:boom . 2) (:a . 3)))
+          (setq pub-res
+                (list (casync-<!! (casync-into nil sub))
+                      errs)))))
+    (list split-res part-res pub-res)))
+
+(casync-deftest-thunk casync-ops/mult-auto-removes-closed-tap
+    :equal '((10 20) 1)
+  (let* ((src (casync-chan))
+         (m (casync-mult src))
+         (closed-tap (casync-tap m (casync-chan 2)))
+         (live-tap (casync-tap m (casync-chan 2))))
+    (casync-close! closed-tap)
+    (casync->!! src 10)
+    (casync->!! src 20)
+    (casync-close! src)
+    (list (casync-<!! (casync-into nil live-tap))
+          (length (casync--get m :taps)))))
+
+(casync-deftest-thunk casync-ops/pub-buf-fn-and-unsub-and-untap-unmix-all
+    :equal '(((:a . 1)) ((:a . 1) (:a . 2)) 1 0 nil nil nil (10))
+  (let* ((src (casync-chan 8))
+         (buf-topics nil)
+         (p (casync-pub src
+                        (lambda (x) (car x))
+                        (lambda (topic)
+                          (push topic buf-topics)
+                          4)))
+         (s1 (casync-sub p :a (casync-chan 4)))
+         (s2 (casync-sub p :a (casync-chan 4)))
+         (s3 (casync-sub p :b (casync-chan 4)))
+         (s4 (casync-sub p :c (casync-chan 4))))
+    (casync->!! src '(:a . 1))
+    (casync--pump (lambda ()
+                    (and (> (casync-buffer-count (casync--get s1 :buf)) 0)
+                         (> (casync-buffer-count (casync--get s2 :buf)) 0))))
+    (casync-unsub p :a s1)
+    (casync->!! src '(:a . 2))
+    (casync--pump (lambda ()
+                    (= (casync-buffer-count (casync--get s2 :buf)) 2)))
+    (casync-unsub p :a s2)
+    (let ((after-unsub-a (gethash :a (casync--get p :mults)))
+          (s1-open (not (casync--get s1 :closed))))
+      (casync-unsub-all p :b)
+      (let ((after-topic-unsub (hash-table-count (casync--get p :mults))))
+        (casync-unsub-all p)
+        (let ((mult-count (hash-table-count (casync--get p :mults)))
+              (s3-open (not (casync--get s3 :closed)))
+              (s4-open (not (casync--get s4 :closed))))
+          (casync-close! s1)
+          (casync-close! s2)
+          (casync-close! src)
+          (when (and s1-open s3-open s4-open)
+            ;; Also verify untap-all and unmix-all.
+            (let* ((msrc (casync-chan 2))
+                   (m (casync-mult msrc))
+                   (t1 (casync-tap m (casync-chan 2)))
+                   (mx-out (casync-chan 2))
+                   (mx (casync-mix mx-out))
+                   (in1 (casync-test--make-filled-chan '(10 20))))
+              (casync-untap-all m)
+              (casync->!! msrc :ignored)
+              (casync-close! msrc)
+              (casync-admix mx in1)
+              (let ((first-mixed (casync-<!! mx-out)))
+                (casync-unmix-all mx)
+                (casync-test--settle)
+                (list (casync-<!! (casync-into nil s1))
+                      (casync-<!! (casync-into nil s2))
+                      after-topic-unsub
+                      mult-count
+                      after-unsub-a
+                      (casync-poll! t1)
+                      (casync-poll! mx-out)
+                      (list first-mixed))))))))))
+
+
 (provide 'casync-tests)
 
 ;;; casync-tests.el ends here
