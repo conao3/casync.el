@@ -1,6 +1,6 @@
 ;;; casync-tests.el --- Test definitions for casync  -*- lexical-binding: t; -*-
 
-;; Copyright (C) 2024  Naoya Yamashita
+;; Copyright (C) 2024-2026  Naoya Yamashita
 
 ;; Author: Naoya Yamashita <conao3@gmail.com>
 ;; URL: https://github.com/conao3/casync.el
@@ -156,7 +156,7 @@ expands correctly, and with a fresh scheduler state."
                (condition-case nil
                    (casync-alts!! (list in (list out :abandoned)) :priority t)
                  (quit t))))
-          (list quit-seen (casync--get in :takes) (casync--get out :puts)
+          (list quit-seen (casync--channel-takes in) (casync--channel-puts out)
                 (progn (casync-offer! in :kept) (casync-poll! in))
                 (casync-poll! out)))
       (cancel-timer timer)
@@ -186,18 +186,18 @@ expands correctly, and with a fresh scheduler state."
   (let ((ch (casync-chan)))
     (ignore-errors (casync-<!! ch))
     (ignore-errors (casync->!! ch :abandoned))
-    (list (casync--get ch :takes) (casync--get ch :puts))))
+    (list (casync--channel-takes ch) (casync--channel-puts ch))))
 
 (casync-deftest-thunk casync-alts/same-channel-cannot-match-itself :equal '(:external nil)
   (let ((ch (casync-chan)))
     (casync--dispatch (lambda () (casync-put! ch :external #'ignore)))
     (let ((winner (casync-alts!! (list ch (list ch :self)) :priority t)))
-      (list (car winner) (casync--get ch :puts)))))
+      (list (car winner) (casync--channel-puts ch)))))
 
 (casync-deftest-thunk casync-alts/invalid-later-operation-clears-earlier-take :eq nil
   (let ((ch (casync-chan)))
     (ignore-errors (casync-alts!! (list ch (list ch nil)) :priority t))
-    (casync--get ch :takes)))
+    (casync--channel-takes ch)))
 
 (cort-deftest casync-channel/buffered-put-take
   '((:= (casync-test-fresh
@@ -489,7 +489,7 @@ expands correctly, and with a fresh scheduler state."
                   (casync-go
                     (casync-alts! (list take (list put :x))
                                   :priority t :default nil)))))
-    (list result (casync--get take :takes) (casync--get put :puts))))
+    (list result (casync--channel-takes take) (casync--channel-puts put))))
 
 (casync-deftest-thunk casync-alts/invalid-shapes-do-not-consume-ready-value
     :equal '(t t t :ready)
@@ -515,7 +515,7 @@ expands correctly, and with a fresh scheduler state."
     (let ((failed (condition-case nil
                       (casync-alts!! (list first busy) :priority t)
                     (error t))))
-      (list failed (casync--get first :takes)
+      (list failed (casync--channel-takes first)
             (casync->!! busy :kept) value))))
 
 (casync-deftest-thunk casync-alts/winner-clears-losing-handlers-before-resume
@@ -526,10 +526,10 @@ expands correctly, and with a fresh scheduler state."
          (out (casync-go
                 (let ((result (casync-alts! (list take (list put :loser) win))))
                   (list (car result) (eq (cadr result) win))))))
-    (casync--pump (lambda () (casync--get win :takes)))
+    (casync--pump (lambda () (casync--channel-takes win)))
     (list (casync-offer! win :winner)
-          (casync--get take :takes)
-          (casync--get put :puts)
+          (casync--channel-takes take)
+          (casync--channel-puts put)
           (casync-poll! out)
           (casync-<!! out))))
 
@@ -598,14 +598,6 @@ expands correctly, and with a fresh scheduler state."
   (let ((start (float-time)))
     (casync-<!! (casync-timeout 100))
     (>= (- (float-time) start) 0.08)))
-
-(casync-deftest-thunk casync-timeout/dedup :eq t
-  (let ((casync-timeout-resolution 0.1))
-    (let ((a (casync-timeout 1000)))
-      (unwind-protect
-          (eq a (casync-timeout 950))
-        (casync-close! a)
-        (mapc (lambda (entry) (casync-close! (cdr entry))) casync--timeouts)))))
 
 (casync-deftest-thunk casync-timeout/cancel-reschedules-the-remaining-deadline
     :equal '((1 t t t) 0 nil nil)
@@ -795,12 +787,6 @@ expands correctly, and with a fresh scheduler state."
       (condition-case nil
           (casync->! ch nil)
         (error :caught))))))
-
-(casync-deftest-thunk casync-go/older-expansion-receives-unwrapped-value
-    :eq :legacy
-  (let ((ch (casync-test--ident :legacy)))
-    ;; This is the form emitted by the earlier parking macro.
-    (casync-<!! (casync--run-go (iter2-lambda () (iter-yield (list :take ch)))))))
 
 (casync-deftest-thunk casync-go/park-errors-can-recover-and-park-again
     :equal '(:caught :kept)
@@ -1041,7 +1027,7 @@ expands correctly, and with a fresh scheduler state."
         (out (casync-chan)))
     (casync--dispatch (lambda () (error "First failure")))
     (casync--dispatch (lambda () (setq ran-after t)))
-    (casync--run-pending)
+    (casync-test--settle)
     (casync-pipeline-async
      1 out
      (lambda (x rc)
@@ -1092,7 +1078,7 @@ expands correctly, and with a fresh scheduler state."
     ;; Simulate pre-existing queued takers alongside buffered + parked puts.
     (dolist (_ '(1 2 3 4))
       (let ((h (casync--make-handler (list t) (lambda (v) (push v takes)) t)))
-        (casync--set ch :takes (nconc (casync--get ch :takes) (list h)))))
+        (setf (casync--channel-takes ch) (nconc (casync--channel-takes ch) (list h)))))
     (casync-close! ch)
     (casync--pump (lambda () (and (= (length takes) 4) (= (length puts) 2))))
     (list (nreverse takes) (nreverse puts))))
@@ -1180,7 +1166,9 @@ expands correctly, and with a fresh scheduler state."
 (cort-deftest casync-alt/syntax-and-opts-validation
   '((:cort-error error (macroexpand '(casync-alt!)))
     (:cort-error error (macroexpand '(casync-alt! c)))
-    (:cort-error error (macroexpand '(casync-alt! c 1)))
+    (:cort-error error (macroexpand '(casync-alt! [] 1)))
+    (:cort-error error (macroexpand '(casync-alt! c ((v) . v))))
+    (:cort-error error (macroexpand '(casync-alt! c 1 :timeout 1)))
     (:cort-error error (macroexpand '(casync-alt! c ((a b c) a))))
     (:cort-error error (macroexpand '(casync-alt! c ((:kw) :bad))))
     (:cort-error error (macroexpand '(casync-alt! c ((v) v) :default 1 :default 2)))
@@ -1390,7 +1378,7 @@ expands correctly, and with a fresh scheduler state."
     (casync->!! src 20)
     (casync-close! src)
     (list (casync-<!! (casync-into nil live-tap))
-          (length (casync--get m :taps)))))
+          (length (casync--mult-taps m)))))
 
 (casync-deftest-thunk casync-ops/pub-buf-fn-and-unsub-and-untap-unmix-all
     :equal '(((:a . 1)) ((:a . 1) (:a . 2)) 1 0 nil nil nil (10))
@@ -1407,21 +1395,21 @@ expands correctly, and with a fresh scheduler state."
          (s4 (casync-sub p :c (casync-chan 4))))
     (casync->!! src '(:a . 1))
     (casync--pump (lambda ()
-                    (and (> (casync-buffer-count (casync--get s1 :buf)) 0)
-                         (> (casync-buffer-count (casync--get s2 :buf)) 0))))
+                    (and (> (casync-buffer-count (casync--channel-buf s1)) 0)
+                         (> (casync-buffer-count (casync--channel-buf s2)) 0))))
     (casync-unsub p :a s1)
     (casync->!! src '(:a . 2))
     (casync--pump (lambda ()
-                    (= (casync-buffer-count (casync--get s2 :buf)) 2)))
+                    (= (casync-buffer-count (casync--channel-buf s2)) 2)))
     (casync-unsub p :a s2)
-    (let ((after-unsub-a (gethash :a (casync--get p :mults)))
-          (s1-open (not (casync--get s1 :closed))))
+    (let ((after-unsub-a (gethash :a (casync--pub-mults p)))
+          (s1-open (not (casync--channel-closed s1))))
       (casync-unsub-all p :b)
-      (let ((after-topic-unsub (hash-table-count (casync--get p :mults))))
+      (let ((after-topic-unsub (hash-table-count (casync--pub-mults p))))
         (casync-unsub-all p)
-        (let ((mult-count (hash-table-count (casync--get p :mults)))
-              (s3-open (not (casync--get s3 :closed)))
-              (s4-open (not (casync--get s4 :closed))))
+        (let ((mult-count (hash-table-count (casync--pub-mults p)))
+              (s3-open (not (casync--channel-closed s3)))
+              (s4-open (not (casync--channel-closed s4))))
           (casync-close! s1)
           (casync-close! s2)
           (casync-close! src)
@@ -1462,46 +1450,39 @@ expands correctly, and with a fresh scheduler state."
     :equal '(t 0 nil nil)
   (let* ((items (number-sequence 1 6000))
          (ch (casync-chan 6000))
-         (buf (casync--get ch :buf)))
+         (buf (casync--channel-buf ch)))
     (dolist (x items)
       (casync-offer! ch x))
     (casync-close! ch)
     (let ((out (casync-<!! (casync-into nil ch))))
       (list (equal out items)
             (casync-buffer-count buf)
-            (casync--get buf :head)
-            (casync--get buf :tail)))))
+            (casync--buffer-head buf)
+            (casync--buffer-tail buf)))))
 
-(casync-deftest-thunk casync-timeout/zero-negative-and-monotonic-quantized-dedup
-    :equal '(t t nil nil 0 nil nil t 1)
-  (let* ((z (casync-timeout 0))
-         (neg (casync-timeout -10))
-         (z-closed (casync--get z :closed))
-         (neg-closed (casync--get neg :closed))
-         (z-val (casync-<!! z))
-         (neg-val (casync-<!! neg))
-         (pending-before casync--external-pending)
-         (timer-before casync--timeout-timer)
-         (list-before casync--timeouts)
-         (casync-timeout-resolution 0.1)
-         (fake-now 1000.010)
-         (orig-float-time (symbol-function 'float-time)))
+(casync-deftest-thunk casync-timeout/zero-and-negative-are-closed
+    :equal '(t t nil nil 0 nil nil)
+  (let ((zero (casync-timeout 0))
+        (negative (casync-timeout -10)))
+    (list (casync--channel-closed zero) (casync--channel-closed negative)
+          (casync-<!! zero) (casync-<!! negative)
+          casync--external-pending casync--timeout-timer casync--timeouts)))
+
+(casync-deftest-thunk casync-timeout/early-close-leaves-equal-deadlines-pending
+    :equal '(nil 2 t nil 1 0)
+  (let ((orig-float-time (symbol-function 'float-time)))
     (cl-letf (((symbol-function 'float-time)
                (lambda (&optional time)
-                 (if time
-                     (funcall orig-float-time time)
-                   fake-now))))
-      (let ((t1 (casync-timeout 100)))
-        (setq fake-now 1000.015)
-        (let ((t2 (casync-timeout 100)))
-          (unwind-protect
-              (list z-closed neg-closed z-val neg-val
-                    pending-before timer-before list-before
-                    (eq t1 t2)
-                    casync--external-pending)
-            (casync-close! t1)
-            (casync-close! t2)))))))
-
+                 (if time (funcall orig-float-time time) 1000.0))))
+      (let* ((a (casync-timeout 100))
+             (b (casync-timeout 100))
+             (before casync--external-pending))
+        (casync-close! a)
+        (let ((state (list (eq a b) before
+                           (casync--channel-closed a) (casync--channel-closed b)
+                           casync--external-pending)))
+          (casync-close! b)
+          (append state (list casync--external-pending)))))))
 
 (casync-deftest-thunk casync-ops/untap-and-unmix
     :equal '((10) (10 20) (100 200 300) 999)
@@ -1511,8 +1492,8 @@ expands correctly, and with a fresh scheduler state."
          (t2 (casync-tap m (casync-chan 4))))
     (casync->!! msrc 10)
     (casync--pump (lambda ()
-                    (and (= (casync-buffer-count (casync--get t1 :buf)) 1)
-                         (= (casync-buffer-count (casync--get t2 :buf)) 1))))
+                    (and (= (casync-buffer-count (casync--channel-buf t1)) 1)
+                         (= (casync-buffer-count (casync--channel-buf t2)) 1))))
     (casync-untap m t1)
     (casync->!! msrc 20)
     (casync-close! msrc)
@@ -1524,14 +1505,14 @@ expands correctly, and with a fresh scheduler state."
       (casync-admix mx in1)
       (casync-admix mx in2)
       (casync-offer! in1 100)
-      (casync--pump (lambda () (= (casync-buffer-count (casync--get out :buf)) 1)))
+      (casync--pump (lambda () (= (casync-buffer-count (casync--channel-buf out)) 1)))
       (casync-unmix mx in1)
       (casync-test--settle)
       (casync-offer! in1 999)
       (casync-offer! in2 200)
       (casync-offer! in2 300)
       (casync-close! in2)
-      (casync--pump (lambda () (= (casync-buffer-count (casync--get out :buf)) 3)))
+      (casync--pump (lambda () (= (casync-buffer-count (casync--channel-buf out)) 3)))
       (casync-close! out)
       (list (casync-<!! (casync-into nil t1))
             (casync-<!! (casync-into nil t2))
@@ -1628,7 +1609,7 @@ expands correctly, and with a fresh scheduler state."
     ;; pipe with close = nil
     (let ((in-pipe (casync-to-chan! '(3 4))))
       (casync-pipe in-pipe out-pipe nil)
-      (casync--pump (lambda () (= (casync-buffer-count (casync--get out-pipe :buf)) 2)))
+      (casync--pump (lambda () (= (casync-buffer-count (casync--channel-buf out-pipe)) 2)))
       (casync-test--settle)
       (casync-offer! out-pipe :after)
       (casync-close! out-pipe))
@@ -1637,14 +1618,14 @@ expands correctly, and with a fresh scheduler state."
       (casync-sub p :k out-sub nil)
       (casync->!! pub-src '(:k . 1))
       (casync-close! pub-src)
-      (casync--pump (lambda () (= (casync-buffer-count (casync--get out-sub :buf)) 1)))
+      (casync--pump (lambda () (= (casync-buffer-count (casync--channel-buf out-sub)) 1)))
       (casync-test--settle)
       (casync-offer! out-sub :after)
       (casync-close! out-sub))
     ;; pipeline with close = nil
     (casync-pipeline 2 out-pipe-fn (lambda (x) (* x 10))
                      (casync-to-chan! '(1 2)) nil)
-    (casync--pump (lambda () (= (casync-buffer-count (casync--get out-pipe-fn :buf)) 2)))
+    (casync--pump (lambda () (= (casync-buffer-count (casync--channel-buf out-pipe-fn)) 2)))
     (casync-test--settle)
     (casync-offer! out-pipe-fn :after)
     (casync-close! out-pipe-fn)
@@ -1656,7 +1637,7 @@ expands correctly, and with a fresh scheduler state."
          (casync->! rc (* x 100))
          (casync-close! rc)))
      (casync-to-chan! '(1 2)) nil)
-    (casync--pump (lambda () (= (casync-buffer-count (casync--get out-pipe-async :buf)) 2)))
+    (casync--pump (lambda () (= (casync-buffer-count (casync--channel-buf out-pipe-async)) 2)))
     (casync-test--settle)
     (casync-offer! out-pipe-async :after)
     (casync-close! out-pipe-async)
@@ -1685,22 +1666,316 @@ expands correctly, and with a fresh scheduler state."
       (when (process-live-p proc)
         (delete-process proc)))))
 
-(casync-deftest-thunk casync-timeout/epoch-ulp-quantized-reuse :eq t
-  (let ((casync-timeout-resolution 0.1)
-        (fake-now 1797926800.02)
-        (orig-float-time (symbol-function 'float-time)))
-    (cl-letf (((symbol-function 'float-time)
-               (lambda (&optional time)
-                 (if time
-                     (funcall orig-float-time time)
-                   fake-now))))
-      (let ((a (casync-timeout 1000)))
-        (unwind-protect
-            (and (eq a (casync-timeout 950))
-                 (not (eq a (casync-timeout 750))))
-          (casync-close! a)
-          (mapc (lambda (entry) (casync-close! (cdr entry)))
-                (copy-sequence casync--timeouts)))))))
+(casync-deftest-thunk casync-alt/multiple-operations-share-a-clause
+    :equal '((:b t) (t t :sent) (:c t))
+  (let ((a (casync-chan))
+        (b (casync-test--ident :b))
+        (c (casync-test--ident :c))
+        (out (casync-chan 1)))
+    (list (casync-alt!! [a b] ((v port) (list v (eq port b))))
+          (append (casync-alt!! [a (list out :sent)] ((v port) (list v (eq port out))))
+                  (list (casync-poll! out)))
+          (casync-<!!
+           (casync-go
+             (casync-alt! a :unexpected
+                          [b c] ((v port) (list v (eq port c)))))))))
+
+(casync-deftest-thunk casync-alt/expression-results
+    :equal '(:literal 3 quoted nil :empty-bindings)
+  (list (casync-alt!! (casync-test--ident 1) :literal)
+        (casync-alt!! (casync-test--ident 1) (+ 1 2))
+        (casync-alt!! (casync-test--ident 1) 'quoted)
+        (casync-alt!! (casync-test--ident 1) nil)
+        (casync-alt!! (casync-test--ident 1) (() :empty-bindings))))
+
+(casync-deftest-thunk casync-alt/ready-operation-wins-over-timeout :eq :ready
+  (casync-alt!! (casync-test--ident :ready) ((v) v) :timeout 0))
+
+(defun casync-test--timeout-error-p (thunk)
+  "Return t when calling THUNK signals `casync-timeout-error'."
+  (condition-case nil
+      (progn (funcall thunk) nil)
+    (casync-timeout-error t)))
+
+(casync-deftest-thunk casync-blocking/timeouts-withdraw-the-operation
+    :equal '(t t t t t nil nil 1)
+  (let* ((ch (casync-chan))
+         ;; Keep the pump alive so that only the time limit ends the wait.
+         (alive (casync-timeout 60000))
+         (results
+          (list (casync-test--timeout-error-p (lambda () (casync-<!! ch 0.02)))
+                (casync-test--timeout-error-p (lambda () (casync->!! ch 1 0.02)))
+                (casync-test--timeout-error-p
+                 (lambda () (casync-alts!! (list ch) :timeout 0.02 :priority t)))
+                (casync-test--timeout-error-p
+                 (lambda () (casync-alt!! ch 1 :timeout 0.02)))
+                (let ((casync-blocking-timeout 0.02))
+                  (casync-test--timeout-error-p (lambda () (casync-<!! ch)))))))
+    (prog1 (append results (list (casync--channel-takes ch)
+                                 (casync--channel-puts ch)
+                                 casync--external-pending))
+      (casync-close! alive))))
+
+(casync-deftest-thunk casync-blocking/argument-overrides-default-timeout
+    :equal '(:late t t)
+  (let* ((casync-blocking-timeout 0.001)
+         (ch (casync-chan))
+         (timer (run-at-time 0.03 nil (lambda () (casync-put! ch :late)))))
+    (unwind-protect
+        (list (casync-<!! ch 5)
+              (condition-case nil (casync-<!! ch "1") (wrong-type-argument t))
+              ;; Only blocking operations accept `:timeout'.
+              (let ((casync-error-handler #'ignore))
+                (null (casync-<!! (casync-go (casync-alts! (list ch) :timeout 1))
+                                  5))))
+      (cancel-timer timer))))
+
+(casync-deftest-thunk casync-blocking/nested-pump-in-timer
+    :equal '(:outer :inner nil)
+  (let* ((outer (casync-chan))
+         (inner-value nil)
+         (inhibited :unset)
+         (timer (run-at-time
+                 0.01 nil
+                 (lambda ()
+                   (let ((inner (casync-chan)))
+                     (casync-go
+                       (casync-<! (casync-timeout 10))
+                       (setq inhibited inhibit-quit)
+                       (casync->! inner :inner))
+                     (setq inner-value (casync-<!! inner))
+                     (casync-put! outer :outer))))))
+    (unwind-protect
+        (list (casync-<!! outer 5) inner-value inhibited)
+      (cancel-timer timer))))
+
+(casync-deftest-thunk casync-external/token-prevents-deadlock-and-ends-once
+    :equal '(1 t 0 deadlock 0)
+  (let* ((ch (casync-chan))
+         ;; Unrelated idle work of Emacs must not count as progress.
+         (timer-list nil)
+         (token (casync-external-begin))
+         (pending casync--external-pending)
+         (waited (casync-test--timeout-error-p (lambda () (casync-<!! ch 0.02)))))
+    (casync-external-end token)
+    (casync-external-end token)
+    (list pending waited casync--external-pending
+          (condition-case nil
+              (casync-<!! ch 0.5)
+            (casync-timeout-error 'timeout)
+            (error 'deadlock))
+          casync--external-pending)))
+
+(casync-deftest-thunk casync-callback-chan/delivers-first-value-only
+    :equal '((:first) nil nil t 0)
+  (let* ((later (casync-callback-chan
+                 (lambda (callback)
+                   (run-at-time 0.01 nil
+                                (lambda ()
+                                  (funcall callback :first)
+                                  (funcall callback :second))))))
+         (first (casync-<!! (casync-into nil later) 5))
+         (empty (casync-<!! (casync-callback-chan #'funcall) 5))
+         (none (casync-<!! (casync-callback-chan (lambda (cb) (funcall cb nil))) 5))
+         (failed (condition-case nil
+                     (casync-callback-chan (lambda (_) (error "Start failed")))
+                   (error t))))
+    (list first empty none failed casync--external-pending)))
+
+(casync-deftest-thunk casync-process-chan/streams-all-output
+    :equal '(5000 t 0 nil)
+  (let* ((failure nil)
+         (casync-error-handler (lambda (err) (setq failure err)))
+         (output (apply #'concat
+                        (casync-<!!
+                         (casync-into nil (casync-process-chan
+                                           '("sh" "-c" "i=0; while [ $i -lt 5000 ]; do echo $i; i=$((i+1)); done")))
+                         30)))
+         (lines (split-string output "\n" t)))
+    (list (length lines)
+          (equal lines (mapcar #'number-to-string (number-sequence 0 4999)))
+          casync--external-pending
+          failure)))
+
+(casync-deftest-thunk casync-process-chan/failure-is-reported-after-output
+    :equal '("partial" "Process casync-test-fail: exited abnormally with code 3")
+  (let* ((failure nil)
+         (casync-error-handler (lambda (err) (setq failure err)))
+         (ch (casync-process-chan '("sh" "-c" "printf partial; exit 3")
+                                  :name "casync-test-fail" :buffer 4))
+         (output (apply #'concat (casync-<!! (casync-into nil ch) 5))))
+    (casync--pump (lambda () failure) 5)
+    (list output (error-message-string failure))))
+
+(casync-deftest-thunk casync-process-chan/close-kills-process :equal '(t nil 0)
+  (let* ((before (process-list))
+         (ch (casync-process-chan '("sleep" "60")))
+         (proc (car (cl-set-difference (process-list) before))))
+    (let ((live (and (process-live-p proc) t)))
+      (casync-close! ch)
+      (list live (process-live-p proc) casync--external-pending))))
+
+(casync-deftest-thunk casync-ops/mult-offers-to-taps-concurrently
+    :equal '(:one nil t :one :one :two)
+  (let* ((src (casync-chan 2))
+         (m (casync-mult src))
+         (slow-a (casync-tap m (casync-chan)))
+         (fast (casync-tap m (casync-chan)))
+         (slow-b (casync-tap m (casync-chan))))
+    (casync-offer! src :one)
+    (casync-offer! src :two)
+    (let ((first (casync-<!! fast 5)))
+      (casync-test--settle)
+      (let ((second (casync-poll! fast))
+            (held (= (casync-buffer-count (casync--channel-buf src)) 1)))
+        (list first second held
+              (casync-<!! slow-a 5) (casync-<!! slow-b 5) (casync-<!! fast 5))))))
+
+(casync-deftest-thunk casync-mix/mute-pause-and-solo
+    :equal '((:b1) t (:b2) t (:b3 :a4) (:a5) t)
+  (let* ((out (casync-chan 8))
+         (m (casync-mix out))
+         (a (casync-chan 8))
+         (b (casync-chan 8))
+         (drain (lambda ()
+                  (casync-test--settle)
+                  (let (values v)
+                    (while (setq v (casync-poll! out)) (push v values))
+                    (nreverse values))))
+         (log nil))
+    (casync-admix m b)
+    ;; Muted input: consumed but not forwarded.
+    (casync-toggle m (list (list a :mute t)))
+    (casync-offer! a :a1)
+    (casync-offer! b :b1)
+    (push (funcall drain) log)
+    (push (null (casync-poll! a)) log)
+    ;; Paused input: not consumed.
+    (casync-toggle m (list (list a :mute nil :pause t)))
+    (casync-test--settle)
+    (casync-offer! a :a4)
+    (casync-offer! b :b2)
+    (push (funcall drain) log)
+    (push (= (casync-buffer-count (casync--channel-buf a)) 1) log)
+    ;; Attributes merge, so clearing `:pause' releases the held value.
+    (casync-offer! b :b3)
+    (push (append (funcall drain)
+                  (progn (casync-toggle m (list (list a :pause nil)))
+                         (funcall drain)))
+          log)
+    ;; Solo with solo mode `:pause' leaves the other input untouched.
+    (casync-solo-mode m :pause)
+    (casync-toggle m (list (list a :solo t :mute t)))
+    (casync-test--settle)
+    (casync-offer! b :b6)
+    (casync-offer! a :a5)
+    (push (funcall drain) log)
+    (push (eq (casync-poll! b) :b6) log)
+    (nreverse log)))
+
+(casync-deftest-thunk casync-mix/solo-mode-mute-discards-other-inputs
+    :equal '((:a) nil)
+  (let* ((out (casync-chan 8))
+         (m (casync-mix out))
+         (a (casync-test--ident :a))
+         (b (casync-test--ident :b)))
+    (casync-toggle m (list (list a :solo t) (list b)))
+    (casync-test--settle)
+    (casync-close! out)
+    (list (casync-<!! (casync-into nil out)) (casync-poll! b))))
+
+(cort-deftest casync-mix/argument-validation
+  '((:cort-error error (casync-toggle (casync-mix (casync-chan)) (list (list (casync-chan) :loud t))))
+    (:cort-error error (casync-toggle (casync-mix (casync-chan)) (list (list (casync-chan) :mute))))
+    (:cort-error wrong-type-argument (casync-toggle (casync-mix (casync-chan)) '((:bad :mute t))))
+    (:cort-error error (casync-solo-mode (casync-mix (casync-chan)) :loud))))
+
+(casync-deftest-thunk casync-pipeline/nil-results-are-skipped :equal '((1 3 5) 0)
+  (let* ((errors 0)
+         (casync-error-handler (lambda (_) (cl-incf errors)))
+         (to (casync-chan)))
+    (casync-pipeline 2 to (lambda (x) (and (cl-oddp x) x))
+                     (casync-to-chan! '(1 2 3 4 5)))
+    (list (casync-<!! (casync-into nil to)) errors)))
+
+(casync-deftest-thunk casync-pipeline/blocking-runs-in-child-processes
+    :equal '((1 3) nil 0)
+  (let ((to (casync-chan)))
+    (casync-pipeline-blocking 3 to (lambda (x) (and (= (% x 2) 1) (cons x (emacs-pid))))
+                              (casync-to-chan! '(1 2 3)))
+    (let ((results (casync-<!! (casync-into nil to))))
+      (list (mapcar #'car results)
+            (memq (emacs-pid) (mapcar #'cdr results))
+            casync--external-pending))))
+
+(casync-deftest-thunk casync-pipeline/blocking-stops-workers-when-output-closes
+    :equal '(t nil 0)
+  (let ((before (process-list))
+        (to (casync-chan)))
+    (casync-pipeline-blocking 2 to (lambda (x) (sleep-for (if (= x 1) 1 60)) :done)
+                              (casync-to-chan! '(1 2)))
+    (let ((live (lambda ()
+                  (cl-remove-if-not #'process-live-p
+                                    (cl-set-difference (process-list) before)))))
+      ;; Each worker has a process for its standard error.
+      (casync--pump (lambda () (= (length (funcall live)) 4)) 5)
+      ;; The failed delivery of the first result cancels the second worker.
+      (casync-close! to)
+      (list (not (null (funcall live)))
+            (progn (casync--pump (lambda () (null (funcall live))) 30)
+                   (funcall live))
+            casync--external-pending))))
+
+(casync-deftest-thunk casync-thread/child-inherits-load-path :eq t
+  (let ((load-path (cons "/casync-test-directory" load-path)))
+    (casync-<!! (casync-thread (and (member "/casync-test-directory" load-path) t)))))
+
+(casync-deftest-thunk casync-channel/callbacks-run-on-caller-by-default
+    :equal '(t :value)
+  (let ((ch (casync-chan 1))
+        (put nil)
+        (taken nil))
+    (casync-put! ch :value (lambda (ok) (setq put ok)))
+    (casync-take! ch (lambda (v) (setq taken v)))
+    (list put taken)))
+
+(casync-deftest-thunk casync-scheduler/default-error-handler-warns
+    :equal '((casync "Unhandled error: (error \"Boom\")" :error))
+  (let ((warnings nil))
+    (cl-letf (((symbol-function 'display-warning)
+               (lambda (&rest args) (push args warnings))))
+      (casync--dispatch (lambda () (error "Boom")))
+      (casync--run-pending))
+    warnings))
+
+(casync-deftest-thunk casync-objects/print-bounded-summaries
+    :equal '("#<casync-channel open unbuffered takes:1 puts:0>"
+             "#<casync-channel closed #<casync-buffer fixed 1/2> takes:0 puts:0>"
+             "#<casync-handler active>"
+             "#<casync-buffer promise 0/1>"
+             "#<casync-mult taps:0>"
+             "#<casync-mix inputs:0>"
+             "#<casync-pub topics:0>")
+  (let ((parked (casync-chan))
+        (closed (casync-chan 2)))
+    ;; The parked handler refers back to its channel.
+    (casync-go (casync-alts! (list parked (casync-chan))))
+    (casync-test--settle)
+    (casync-offer! closed :x)
+    (casync-close! closed)
+    (mapcar #'cl-prin1-to-string
+            (list parked closed (car (casync--channel-takes parked))
+                  (casync-promise-buffer) (casync-mult (casync-chan))
+                  (casync-mix (casync-chan))
+                  (casync-pub (casync-chan) #'identity)))))
+
+(casync-deftest-thunk casync-objects/user-data-is-not-mistaken-for-objects
+    :equal '(nil nil nil (casync--reduced :value 1))
+  (list (casync-reduced-p '(casync--reduced :value 1))
+        (casync-channel-p '(casync--channel))
+        (casync-buffer-p '(casync--fixed))
+        (casync-<!! (casync-reduce (lambda (_ x) x) 0
+                                   (casync-to-chan! '((casync--reduced :value 1)))))))
 
 (defun casync-test--pbt-next-rand (state)
   "Advance deterministic 30-bit LCG STATE and return new integer state."
@@ -1836,11 +2111,11 @@ expands correctly, and with a fresh scheduler state."
        (when bad-cb
          (error "PBT callback ran more than once (seed=%d kind=%S ops=%S)"
                 seed kind (reverse op-log)))
-       (when (or (casync--get ch :takes)
-                 (casync--get ch :puts)
+       (when (or (casync--channel-takes ch)
+                 (casync--channel-puts ch)
                  (/= casync--external-pending 0))
          (error "PBT residual channel/scheduler state (seed=%d kind=%S takes=%S puts=%S ext=%d ops=%S)"
-                seed kind (casync--get ch :takes) (casync--get ch :puts)
+                seed kind (casync--channel-takes ch) (casync--channel-puts ch)
                 casync--external-pending (reverse op-log)))
        (pcase kind
          ((or 'unbuffered 'fixed)
