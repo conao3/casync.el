@@ -46,8 +46,8 @@ lint:
 	keg lint
 
 test: build
-	keg exec $(EMACS) -Q --batch -l ./$(PACKAGE_NAME).el -l test/$(PACKAGE_NAME)-tests.el -f cort-test-run
-	keg exec $(EMACS) -Q --batch -l ./$(PACKAGE_NAME).elc -l test/$(PACKAGE_NAME)-tests.el -f cort-test-run
+	keg exec $(EMACS) -Q --batch -l ./$(PACKAGE_NAME).el -l test/$(PACKAGE_NAME)-tests.el -f cort-test-run -f ert-run-tests-batch-and-exit
+	keg exec $(EMACS) -Q --batch -l ./$(PACKAGE_NAME).elc -l test/$(PACKAGE_NAME)-tests.el -f cort-test-run -f ert-run-tests-batch-and-exit
 
 version-check:
 	@status=0; for f in $(SRCS); do \

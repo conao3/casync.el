@@ -176,7 +176,7 @@ Combinators build concurrent dataflow graphs over channels and close downstream 
 
 ** External processes and callbacks
 
-=casync-process-chan= runs a command and delivers its output in chunks.  The channel closes when the process exits, and closing it early kills the process:
+=casync-process-chan= runs a command and delivers its output in chunks.  The channel closes after the process exits and its output drains, and closing it early kills the process:
 
 #+begin_src emacs-lisp
 (apply #'concat
@@ -185,6 +185,25 @@ Combinators build concurrent dataflow graphs over channels and close downstream 
                           '("sh" "-c" "printf 'line-1\nline-2\n'")))))
 ;; => "line-1\nline-2\n"
 #+end_src
+
+The waiting queue holds up to =:max-queue-bytes= (default 1048576, measured
+with =string-bytes= after decoding) and =:max-items= (default 256 chunks).
+Set either limit to a positive integer or =nil= to disable it.  The queue
+excludes one outstanding put and the optional channel =:buffer=.  Passing
+=nil= for both limits allows unbounded growth.
+
+Choose a =:backpressure= policy for a slow consumer.
+
+- =:block= (default) pauses reads so the OS pipe can slow the writer.  It
+  keeps at most one extra filter chunk that did not fit, even if that
+  chunk alone exceeds the byte limit.  Bounded blocking uses POSIX =sh=
+  to redirect both streams into a separate pipe.  Command arguments are
+  passed literally.  The pipe drains even if the child exits while paused.
+- =:drop-oldest= evicts as many waiting chunks as necessary to admit the
+  incoming chunk.  A chunk larger than the byte limit is discarded alone.
+- =:error= stops the process on overflow and passes
+  =(casync-backpressure-error NAME CHUNK-BYTES)= to =casync-error-handler=.
+  Accepted chunks drain before the channel closes.
 
 =casync-callback-chan= turns a callback API into a channel:
 
@@ -332,7 +351,7 @@ Combinators build concurrent dataflow graphs over channels and close downstream 
 
 #+begin_src shell
 make lint   # package-lint, byte-compile, and checkdoc
-make test   # cort test suite against both casync.el and casync.elc
+make test   # Cort and ERT suites against both casync.el and casync.elc
 make version-check  # uses of functions newer than Emacs 27.1
 make check  # lint + test + version-check
 #+end_src

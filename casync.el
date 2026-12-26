@@ -1916,69 +1916,132 @@ to the caller.  BUFFER is passed to `casync-chan' and defaults to 1."
         (casync-close! ch)))
     ch))
 
-(cl-defun casync-process-chan (command &key name buffer coding)
+(define-error 'casync-backpressure-error "Subprocess output queue overflow")
+
+(cl-defun casync-process-chan (command &key name buffer coding
+                                       (max-queue-bytes 1048576) (max-items 256)
+                                       (backpressure :block))
   "Run COMMAND and return a channel of its output strings.
 COMMAND is a list of a program and its arguments.  The channel delivers
 standard output and standard error in chunks of arbitrary size, keeps
 their order, and closes after the last one once the process has exited.
 Report an exit by signal or with non-zero status through
 `casync-error-handler'.  Closing the channel early kills the process.
-Output that arrives faster than it is taken is queued without limit.
+
+MAX-QUEUE-BYTES and MAX-ITEMS bound the waiting queue by decoded string
+bytes and chunk count.  Each is a positive integer or nil for no limit.
+The channel BUFFER and one outstanding put are separate.
+BACKPRESSURE selects how to handle a full queue:
+  :block pauses pipe reads, retaining at most one additional filter
+    chunk until it can be sent.  This requires a POSIX shell.
+  :drop-oldest evicts waiting chunks until the new chunk fits, discarding
+    an oversized chunk if it cannot fit even in an empty queue.
+  :error stops the child and reports `casync-backpressure-error' through
+    `casync-error-handler', draining previously accepted output.
 
 NAME is the process name.  BUFFER is passed to `casync-chan'.  CODING is
 the `:coding' argument of `make-process'."
-  (let* ((ch (casync-chan buffer))
-         (queue (casync--buffer-create 'fixed))
-         (sending nil)
-         (exited nil)
-         (token nil)
-         (proc nil)
-         (send nil))
-    (setq send
-          (lambda ()
-            (unless sending
-              (cond
-               ((> (casync--buffer-count queue) 0)
-                (setq sending t)
-                (casync-put! ch (casync--buffer-dequeue queue)
-                             (lambda (_accepted)
-                               (setq sending nil)
-                               (funcall send))
-                             nil))
-               (exited (casync-close! ch))))))
-    (setq proc
-          (make-process
-           :name (or name "casync-process")
-           :command command
-           :connection-type 'pipe
-           :coding coding
-           :noquery t
-           :filter (lambda (_process chunk)
-                     (unless (string-empty-p chunk)
-                       (casync--buffer-enqueue queue chunk)
-                       (funcall send)))
-           :sentinel (lambda (process event)
-                       (when (memq (process-status process) '(exit signal))
-                         (setq exited t)
-                         (casync-external-end token)
-                         (unless (and (eq (process-status process) 'exit)
-                                      (zerop (process-exit-status process)))
-                           (let ((failure (list 'error
-                                                (format "Process %s: %s"
-                                                        (process-name process)
-                                                        (string-trim event)))))
-                             (casync--dispatch
-                              (lambda () (casync--handle-error failure)))))
-                         (funcall send)))))
-    (setq token (casync-external-begin))
-    (setf (casync--channel-on-close ch)
-          (lambda ()
-            (casync-external-end token)
-            (set-process-filter proc #'ignore)
-            (set-process-sentinel proc #'ignore)
-            (when (process-live-p proc)
-              (delete-process proc))))
-    ch))
+  (when max-queue-bytes (casync--check-positive-integer max-queue-bytes))
+  (when max-items (casync--check-positive-integer max-items))
+  (unless (memq backpressure '(:block :drop-oldest :error))
+    (error "Invalid backpressure strategy: %s" (cl-prin1-to-string backpressure)))
+  (let ((ch (casync-chan buffer))
+        (queue (casync--buffer-create 'fixed))
+        (bytes 0)
+        (name (or name "casync-process"))
+        (blocking (and (eq backpressure :block) (or max-items max-queue-bytes)))
+        sending pending exited eof token proc pipe)
+    (cl-labels
+        ((would-overflow (size)
+           (or (and max-items (>= (casync--buffer-count queue) max-items))
+               (and max-queue-bytes (> (+ bytes size) max-queue-bytes))))
+         (dequeue ()
+           (let ((chunk (casync--buffer-dequeue queue)))
+             (cl-decf bytes (string-bytes chunk))
+             chunk))
+         (send ()
+           (when (and exited eof) (casync-external-end token))
+           (unless sending
+             (let ((chunk (cond
+                           ((casync--buffer-head queue) (dequeue))
+                           (pending (prog1 pending (setq pending nil))))))
+               (cond
+                (chunk
+                 (setq sending t)
+                 (casync-put! ch chunk
+                              (lambda (accepted)
+                                (setq sending nil)
+                                (when (and accepted (not (casync--channel-closed ch)))
+                                  (send)))
+                              nil))
+                ((and exited eof) (casync-close! ch)))))
+           (when (and pipe (not eof) (not pending) (not (would-overflow 1))
+                      (eq (process-status pipe) 'stop))
+             (continue-process pipe)))
+         (stop ()
+           (casync-external-end token)
+           (dolist (p (delq nil (list proc pipe)))
+             (set-process-filter p #'ignore)
+             (set-process-sentinel p #'ignore)
+             (when (process-live-p p) (delete-process p))))
+         (report (failure)
+           (casync--dispatch (lambda () (casync--handle-error failure))))
+         (receive (_process chunk)
+           (unless (string-empty-p chunk)
+             (let ((size (string-bytes chunk)))
+               (when (and (eq backpressure :drop-oldest)
+                          (or (null max-queue-bytes) (<= size max-queue-bytes)))
+                 (while (and (casync--buffer-head queue) (would-overflow size))
+                   (dequeue)))
+               (cond
+                ((not (would-overflow size))
+                 (cl-incf bytes size)
+                 (casync--buffer-enqueue queue chunk))
+                (blocking (setq pending chunk))
+                ((eq backpressure :error)
+                 (setq exited t eof t)
+                 (stop)
+                 (report (list 'casync-backpressure-error name size))))
+               (send)
+               (when (and pipe (or pending (would-overflow 1)))
+                 (stop-process pipe)))))
+         (finish (process event)
+           (when (memq (process-status process) '(exit signal))
+             (setq exited t)
+             (unless pipe (setq eof t))
+             (unless (and (eq (process-status process) 'exit)
+                          (zerop (process-exit-status process)))
+               (report (list 'error (format "Process %s: %s"
+                                            (process-name process)
+                                            (string-trim event)))))
+             (send))))
+      ;; Emacs discards unread data on child exit if its filter is t.
+      ;; A separate pipe has its own EOF and survives a paused child's exit.
+      (unwind-protect
+          (progn
+            (when blocking
+              (let ((program (or (executable-find (car command))
+                                 (signal 'file-missing
+                                         (list "Cannot find program" (car command))))))
+                (setq command (append '("sh" "-c" "exec \"$@\" >&2" "casync")
+                                      (cons program (cdr command)))))
+              (setq pipe
+                    (make-pipe-process
+                     :name (concat name "-output") :buffer nil :coding coding
+                     :noquery t :filter #'receive
+                     :sentinel (lambda (p _event)
+                                 (when (eq (process-status p) 'closed)
+                                   (setq eof t)
+                                   (send))))))
+            (setq proc
+                  (make-process :name name :command command :connection-type 'pipe
+                                :coding coding :noquery t :stderr pipe
+                                ;; The redirected stdout descriptor is unused.
+                                :filter (if pipe t #'receive) :sentinel #'finish)))
+        (when (and pipe (not proc)) (delete-process pipe)))
+      (setq token (casync-external-begin))
+      (setf (casync--channel-on-close ch) #'stop)
+      ch)))
 
 (cl-defun casync-pipeline-async (n to af from &optional (close t))
   "Take values from FROM, apply async AF with parallelism N, put on TO in order.

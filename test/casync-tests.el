@@ -26,6 +26,7 @@
 ;;; Code:
 
 (require 'cort)
+(require 'ert)
 (require 'casync)
 
 
@@ -1781,6 +1782,119 @@ expands correctly, and with a fresh scheduler state."
                      (casync-callback-chan (lambda (_) (error "Start failed")))
                    (error t))))
     (list first empty none failed casync--external-pending)))
+
+(defmacro casync-test-with-output (options &rest body)
+  "Run BODY with a cat process using OPTIONS and an isolated scheduler."
+  (declare (indent 1))
+  `(casync-test-fresh
+    (let* ((failures nil)
+           (casync-error-handler (lambda (err) (push err failures)))
+           (ch (casync-process-chan '("cat") :name "casync-output-test" ,@options))
+           (proc (get-process "casync-output-test"))
+           (pipe (get-process "casync-output-test-output")))
+      (unwind-protect
+          (progn ,@body)
+        (casync-close! ch)))))
+
+(ert-deftest casync-process-chan/invalid-limits ()
+  (dolist (options '((:max-items 0) (:max-items 1.5) (:max-queue-bytes -1)
+                     (:max-queue-bytes t) (:backpressure :discard)))
+    (should-error (apply #'casync-process-chan '("cat") options))))
+
+(ert-deftest casync-process-chan/drop-oldest-items ()
+  (casync-test-with-output (:max-items 2 :max-queue-bytes nil
+                                       :backpressure :drop-oldest)
+    ;; Feed known filter boundaries without depending on OS write coalescing.
+    (dolist (chunk '("sending" "a" "b" "c" ""))
+      (funcall (process-filter proc) proc chunk))
+    (process-send-eof proc)
+    (should (equal (casync-<!! (casync-into nil ch) 5) '("sending" "b" "c")))
+    (should-not failures)))
+
+(ert-deftest casync-process-chan/drop-oldest-bytes ()
+  (casync-test-with-output (:max-items nil :max-queue-bytes 4
+                                       :backpressure :drop-oldest)
+    (dolist (chunk '("a" "b" "c" "é" "é" "oversized"))
+      (funcall (process-filter proc) proc chunk))
+    (process-send-eof proc)
+    (should (equal (casync-<!! (casync-into nil ch) 5) '("a" "é" "é")))
+    (should-not failures)))
+
+(ert-deftest casync-process-chan/error-drains-accepted-output ()
+  (casync-test-with-output (:max-items 1 :backpressure :error)
+    (dolist (chunk '("a" "b" "overflow"))
+      (funcall (process-filter proc) proc chunk))
+    (should-not (process-live-p proc))
+    (should (equal (casync-<!! (casync-into nil ch) 5) '("a" "b")))
+    (should (equal failures '((casync-backpressure-error "casync-output-test" 8))))
+    (should (zerop casync--external-pending))))
+
+(ert-deftest casync-process-chan/oversized-error ()
+  (casync-test-with-output (:max-queue-bytes 1 :backpressure :error)
+    (funcall (process-filter proc) proc "ab")
+    (casync--pump (lambda () failures) 5)
+    (should (eq (caar failures) 'casync-backpressure-error))
+    (should-not (casync-<!! ch 5))
+    (should (zerop casync--external-pending))))
+
+(ert-deftest casync-process-chan/paused-at-exit ()
+  (casync-test-with-output (:max-items 1 :backpressure :block :coding 'utf-8)
+    (let ((filter (process-filter pipe)))
+      (funcall filter pipe "first")
+      (funcall filter pipe "second")
+      (should (eq 'stop (process-status pipe)))
+      (process-send-string proc "last")
+      (process-send-eof proc)
+      (casync--pump (lambda () (eq (process-status proc) 'exit)) 5)
+      (should (equal (apply #'concat (casync-<!! (casync-into nil ch) 5))
+                     "firstsecondlast"))
+      (should-not failures)
+      (should (zerop casync--external-pending)))))
+
+(ert-deftest casync-process-chan/block-byte-limit ()
+  (casync-test-with-output (:max-queue-bytes 3 :max-items nil)
+    (let ((filter (process-filter pipe)))
+      (funcall filter pipe "a")
+      (funcall filter pipe "bc")
+      (should (eq 'open (process-status pipe)))
+      (funcall filter pipe "oversized")
+      (should (eq 'stop (process-status pipe)))
+      (should (equal (casync-<!! ch 5) "a"))
+      (should (equal (casync-<!! ch 5) "bc"))
+      (casync--pump (lambda () (eq 'open (process-status pipe))) 5)
+      (process-send-eof proc)
+      (should (equal (casync-<!! ch 5) "oversized"))
+      (should-not (casync-<!! ch 5))
+      (should-not failures))))
+
+(ert-deftest casync-process-chan/literal-arguments ()
+  (casync-test-fresh
+   (let* ((argument "a b '$HOME' * ; $(echo expanded)")
+          (ch (casync-process-chan (list "printf" "%s" argument) :buffer 2)))
+     (unwind-protect
+         (should (equal (apply #'concat (casync-<!! (casync-into nil ch) 5))
+                        argument))
+       (casync-close! ch)))))
+
+(ert-deftest casync-process-chan/large-output-with-final-stderr ()
+  (casync-test-fresh
+   (let ((ch (casync-process-chan
+              '("sh" "-c" "head -c 1048576 /dev/zero && printf last >&2")
+              :coding 'binary :max-items 1 :max-queue-bytes 16)))
+     (unwind-protect
+         (let ((output (apply #'concat (casync-<!! (casync-into nil ch) 10))))
+           (should (equal output (concat (make-string 1048576 0) "last")))
+           (should (zerop casync--external-pending)))
+       (casync-close! ch)))))
+
+(ert-deftest casync-process-chan/close-while-paused ()
+  (casync-test-with-output (:max-items 1)
+    (dotimes (_ 2) (funcall (process-filter pipe) pipe "a"))
+    (should (eq 'stop (process-status pipe)))
+    (casync-close! ch)
+    (should-not (process-live-p proc))
+    (should-not (process-live-p pipe))
+    (should (zerop casync--external-pending))))
 
 (casync-deftest-thunk casync-process-chan/streams-all-output
     :equal '(5000 t 0 nil)
