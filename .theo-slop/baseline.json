@@ -1,0 +1,373 @@
+{
+  "base": "f50e281bb108ea1338b94620707b246595cc32bd",
+  "environment": "Debian 13 x86_64, Emacs 30.1, batch -Q",
+  "dependencies": {
+    "iter2": "632232b5ee627bf5d299db0b7714b3b687a0124c",
+    "emacs-async": "93be69563f6f25ee48977878110de3912b1d6d72",
+    "cort.el": "8c32160e9462d5214a5c2b9526a1b1c6bed13985",
+    "ansi.el": "584be727097c9e34638d8c6161560de60202fb18"
+  },
+  "command": "emacs -Q --batch -L $D/iter2 -L $D/emacs-async -L $D/cort.el -L $D/ansi.el -l ./casync.$mode -l test/casync-tests.el -f cort-test-run -f ert-run-tests-batch-and-exit",
+  "timing": "Python perf_counter_ns around each fresh process including startup and output capture. Compiled once before timing. D contains the dependency checkouts. Excludes Keg, compilation, pilots and make check. Other VM setup overlapped these runs.",
+  "pairs": 10,
+  "tests_per_mode": 216,
+  "total_executions": 4320,
+  "observed_flakes": [],
+  "cort_columns": [
+    "run",
+    "expected",
+    "failed",
+    "errored"
+  ],
+  "ert_columns": [
+    "run",
+    "expected",
+    "unexpected"
+  ],
+  "median_seconds": {
+    "el": 5.0402996415,
+    "elc": 3.555327653
+  },
+  "runs": [
+    {
+      "pair": 1,
+      "mode": "el",
+      "wall_seconds": 5.192731926,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 1,
+      "mode": "elc",
+      "wall_seconds": 3.427221118,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 2,
+      "mode": "el",
+      "wall_seconds": 5.123385385,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 2,
+      "mode": "elc",
+      "wall_seconds": 3.553722372,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 3,
+      "mode": "el",
+      "wall_seconds": 4.883248746,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 3,
+      "mode": "elc",
+      "wall_seconds": 3.549685848,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 4,
+      "mode": "el",
+      "wall_seconds": 4.913831759,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 4,
+      "mode": "elc",
+      "wall_seconds": 3.582602615,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 5,
+      "mode": "el",
+      "wall_seconds": 4.821865339,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 5,
+      "mode": "elc",
+      "wall_seconds": 3.512327264,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 6,
+      "mode": "el",
+      "wall_seconds": 4.814593452,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 6,
+      "mode": "elc",
+      "wall_seconds": 3.520135263,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 7,
+      "mode": "el",
+      "wall_seconds": 4.957213898,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 7,
+      "mode": "elc",
+      "wall_seconds": 3.760233844,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 8,
+      "mode": "el",
+      "wall_seconds": 5.260153704,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 8,
+      "mode": "elc",
+      "wall_seconds": 3.563570904,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 9,
+      "mode": "el",
+      "wall_seconds": 5.926470302,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 9,
+      "mode": "elc",
+      "wall_seconds": 3.956185404,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 10,
+      "mode": "el",
+      "wall_seconds": 5.566622223,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    },
+    {
+      "pair": 10,
+      "mode": "elc",
+      "wall_seconds": 3.556932934,
+      "exit": 0,
+      "cort": [
+        206,
+        206,
+        0,
+        0
+      ],
+      "ert": [
+        10,
+        10,
+        0
+      ]
+    }
+  ]
+}

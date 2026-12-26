@@ -1,0 +1,60 @@
+{
+  "base": "f50e281bb108ea1338b94620707b246595cc32bd",
+  "stage": 1,
+  "findings": [
+    {
+      "id": "A1",
+      "kind": "bug",
+      "severity": "high",
+      "location": "casync.el:2059-2070",
+      "title": "Pipeline invokes AF after output closure",
+      "evidence": "With the producer parked on an empty input, closing TO then offering 42 succeeds and invokes AF with 42 in both modes.",
+      "verify": "Check that closing TO withdraws the pending FROM take and prevents side effects."
+    },
+    {
+      "id": "A2",
+      "kind": "bug",
+      "severity": "high",
+      "location": "casync.el:1304-1316",
+      "title": "Pipe consumes input even with an already closed destination",
+      "evidence": "A fresh unbuffered FROM accepts 42 after starting a pipe with closed TO. TO returns nil in both modes.",
+      "verify": "An offer with no other consumer should fail when TO is already closed."
+    },
+    {
+      "id": "A3",
+      "kind": "bug",
+      "severity": "medium",
+      "location": "casync.el:1280-1302",
+      "title": "An invalid sequence element strands the transfer output",
+      "evidence": "Transferring (1 nil 2) reports a put error, delivers 1, leaves the channel open and accepts a new offer in both modes.",
+      "verify": "Check abnormal exit cleanup with default close and preserve explicit close=nil ownership."
+    },
+    {
+      "id": "A4",
+      "kind": "redundant-state",
+      "severity": "low",
+      "location": "casync.el:102-122,1526,1593,1689",
+      "title": "Four private controller fields have no readers",
+      "evidence": "No tracked code reads mult.ch, mix.out, pub.ch or pub.topic-fn. The loops capture their arguments directly.",
+      "verify": "Check private layout assumptions and object lifetime before dropping slots."
+    },
+    {
+      "id": "A5",
+      "kind": "probabilistic-test",
+      "severity": "low",
+      "location": "test/casync-tests.el:537-548",
+      "title": "Random choice test can fail for a correct shuffle",
+      "evidence": "All three choices must occur in 30 draws. Under independent uniform draws the false failure probability is 0.00001564528514 per run.",
+      "verify": "Use controlled permutations to exercise each first choice."
+    },
+    {
+      "id": "A6",
+      "kind": "unnecessary-sleep",
+      "severity": "low",
+      "location": "test/casync-tests.el:1651-1668",
+      "title": "Two stream delays do not establish chunk boundaries",
+      "evidence": "The concatenated output assertion passed 30/30 times per mode with a single printf and no sleeps.",
+      "verify": "Use explicit filter calls if multiple chunks are required. Otherwise omit the 20 ms of requested delay."
+    }
+  ]
+}
