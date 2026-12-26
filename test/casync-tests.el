@@ -534,18 +534,20 @@ expands correctly, and with a fresh scheduler state."
           (casync-poll! out)
           (casync-<!! out))))
 
-(casync-deftest-thunk casync-alts/random-checks-all :eq t
-  (let ((seen (casync-<!! (casync-go
-                           (let ((acc nil) (i 0))
-                             (while (< i 30)
-                               (let ((r (casync-alts!
-                                         (list (casync-test--ident :one)
-                                               (casync-test--ident :two)
-                                               (casync-test--ident :three)))))
-                                 (push (nth 0 r) acc))
-                               (setq i (1+ i)))
-                             acc)))))
-    (and (memq :one seen) (memq :two seen) (memq :three seen) t)))
+(casync-deftest-thunk casync-alts/random-checks-all
+    :equal '(:one :one :two :two :three :three)
+  (let (winners)
+    (dotimes (first 3)
+      (dotimes (second 2)
+        (let ((draws (list first second 0))
+              (ports (mapcar #'casync-test--ident '(:one :two :three))))
+          (cl-letf (((symbol-function 'random)
+                     (lambda (limit)
+                       (unless (= limit (length draws)) (error "Unexpected bound"))
+                       (pop draws))))
+            (push (car (casync-alts!! ports)) winners))
+          (when draws (error "Incomplete shuffle")))))
+    (nreverse winners)))
 
 (casync-deftest-thunk casync-alts/put-on-closed-no-error :eq :ok
   (let ((open (casync-chan)) (closed (casync-chan)))
@@ -1244,6 +1246,41 @@ expands correctly, and with a fresh scheduler state."
   "Drain all currently scheduled thunks."
   (while casync--run-queue
     (casync--run-pending)))
+
+(casync-deftest-thunk casync-ops/closed-destination-withdraws-take :eq t
+  (let ((calls 0))
+    (dolist (pipeline '(nil t))
+      (dolist (preclosed '(nil t))
+        (let ((src (casync-chan))
+              (dst (casync-chan)))
+          (when preclosed (casync-close! dst))
+          (unless (eq dst
+                      (if pipeline
+                          (casync-pipeline-async
+                           1 dst (lambda (_ rc) (cl-incf calls) (casync-close! rc)) src)
+                        (casync-pipe src dst)))
+            (error "Wrong destination"))
+          (casync-test--settle)
+          (unless (or preclosed (casync--channel-takes src))
+            (error "Expected a parked take"))
+          (casync-close! dst)
+          (when (casync-offer! src 17) (error "Input consumed after close"))
+          (casync-test--settle))))
+    (zerop calls)))
+
+(casync-deftest-thunk casync-ops/transfer-error-respects-ownership :eq t
+  (let* ((errors nil)
+         (casync-error-handler (lambda (err) (push (error-message-string err) errors)))
+         (owned (casync-to-chan! [7 nil 8] 2))
+         (borrowed (casync-chan 2))
+         (done (casync-onto-chan! borrowed [7 nil 8] nil)))
+    (casync-test--settle)
+    (and (equal errors '("Cannot put nil on a channel" "Cannot put nil on a channel"))
+         (null (casync-<!! done))
+         (equal (casync-poll! owned) 7)
+         (null (casync-offer! owned 9))
+         (equal (casync-poll! borrowed) 7)
+         (casync-offer! borrowed 9))))
 
 (casync-deftest-thunk casync-ops/downstream-close-stops-upstream
     :equal '(t t t t t t t t t t)

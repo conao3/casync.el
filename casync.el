@@ -590,11 +590,12 @@ When ENQUEUE is non-nil and the take cannot complete, park HANDLER."
             (casync--box nil))
            (enqueue
             (when (casync--handler-blockable handler)
-              (setf (casync--channel-takes ch)
-                    (cl-delete-if-not #'casync--handler-active-p
-                                      (casync--channel-takes ch)))
               (when (>= (length (casync--channel-takes ch)) casync--max-queue-size)
-                (error "Too many pending takes"))
+                (setf (casync--channel-takes ch)
+                      (cl-delete-if-not #'casync--handler-active-p
+                                        (casync--channel-takes ch)))
+                (when (>= (length (casync--channel-takes ch)) casync--max-queue-size)
+                  (error "Too many pending takes")))
               (setf (casync--channel-takes ch)
                     (nconc (casync--channel-takes ch) (list handler))))
             nil)
@@ -785,6 +786,10 @@ Return t on success or nil when CH is closed.  Signal
 Valid only inside the body of `casync-go'."
   `(casync--park-result (iter-yield (list :take ,ch))))
 
+(defmacro casync--take-while-open! (from to)
+  "Park until FROM produces a value or TO closes."
+  `(casync--park-result (iter-yield (list :take-until-closed ,from ,to))))
+
 (defmacro casync->! (ch val)
   "Park the current go block until VAL is put on CH.
 Valid only inside the body of `casync-go'."
@@ -907,6 +912,28 @@ expression inside IT when non-nil.  Treat an untagged
          (casync--dispatch
           (lambda () (casync--go-resume it result-ch nil err))))))))
 
+(defun casync--take-until-closed (from to resume)
+  "Take from FROM or resume with nil if TO closes first.
+Withdraw a parked take synchronously so the next offer cannot reach it.
+Always call RESUME on the scheduler."
+  (if (casync--channel-closed to)
+      (casync--dispatch (lambda () (funcall resume nil)))
+    (let* ((handler (casync--make-handler (list t) resume t))
+           (box (casync--channel-take! from handler t)))
+      (if box
+          (casync--notify handler (casync--unbox box))
+        (let ((cancel (lambda (previous)
+                        (setf (casync--channel-takes from)
+                              (delq handler (casync--channel-takes from)))
+                        (casync--handler-commit handler)
+                        (casync--notify handler nil)
+                        (when previous (funcall previous)))))
+          (add-function :around (casync--channel-on-close to) cancel)
+          (setf (casync--handler-cleanup handler)
+                (lambda ()
+                  (when (casync--channel-on-close to)
+                    (remove-function (casync--channel-on-close to) cancel)))))))))
+
 (defun casync--go-dispatch-request (it result-ch request)
   "Perform park REQUEST for go iterator IT bound to RESULT-CH.
 Always resume IT on the scheduler to keep the call stack flat."
@@ -914,6 +941,8 @@ Always resume IT on the scheduler to keep the call stack flat."
     (pcase request
       (`(:take ,ch)
        (casync-take! ch resume nil))
+      (`(:take-until-closed ,from ,to)
+       (casync--take-until-closed from to resume))
       (`(:put ,ch ,val)
        (casync-put! ch val resume nil))
       (`(:alts ,ops ,opts)
@@ -1289,10 +1318,10 @@ when the transfer finishes."
     (casync-go
       (let ((open t)
             (rest items))
-        (while (and open rest)
-          (setq open (casync->! ch (pop rest))))
-        (when (and open close)
-          (casync-close! ch))))))
+        (unwind-protect
+            (while (and open rest)
+              (setq open (casync->! ch (pop rest))))
+          (when close (casync-close! ch)))))))
 
 (defun casync-to-chan! (coll &optional buffer)
   "Return a channel that delivers each element of COLL and then closes.
@@ -1308,7 +1337,7 @@ Return TO."
   (casync--check-channel from)
   (casync--check-channel to)
   (casync-go-loop ()
-    (let ((v (casync-<! from)))
+    (let ((v (casync--take-while-open! from to)))
       (if (null v)
           (when close (casync-close! to))
         (when (casync->! to v)
@@ -2059,20 +2088,18 @@ exhausted unless CLOSE is nil.  Return TO."
       (if (or (casync--channel-closed to)
               (null (casync-<! permits)))
           (casync-close! results)
-        (if (casync--channel-closed to)
-            (casync-close! results)
-          (let ((input (casync-<! from)))
-            (if (null input)
-                (casync-close! results)
-              (let ((rc (casync-chan 1)))
-                (condition-case err
-                    (funcall af input rc)
-                  (error
-                   (casync-close! rc)
-                   (casync--handle-error err)))
-                (if (casync->! results rc)
-                    (casync-recur)
-                  (casync-close! rc))))))))
+        (let ((input (casync--take-while-open! from to)))
+          (if (null input)
+              (casync-close! results)
+            (let ((rc (casync-chan 1)))
+              (condition-case err
+                  (funcall af input rc)
+                (error
+                 (casync-close! rc)
+                 (casync--handle-error err)))
+              (if (casync->! results rc)
+                  (casync-recur)
+                (casync-close! rc)))))))
     (casync-go-loop ()
       (let ((rc (casync-<! results)))
         (if (null rc)
