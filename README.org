@@ -4,362 +4,85 @@
 
 #+html: <p align="center"><strong>Clojure core.async style channels and coroutines for Emacs Lisp</strong></p>
 
-#+html: <p align="center"><a href="https://github.com/conao3/casync.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/casync.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/casync.el"><img src="https://img.shields.io/static/v1?label=elispore&message=casync.el&color=c96442" alt="Elispore"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/casync.el" alt="License"></a> <a href="casync.el"><img src="https://img.shields.io/badge/Emacs-27.1%2B-7F5AB6" alt="Emacs 27.1+"></a> <a href="https://github.com/conao3/casync.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/casync.el?style=flat" alt="GitHub stars"></a></p>
+#+html: <p align="center"><a href="https://github.com/conao3/casync.el/actions/workflows/ci.yml"><img src="https://github.com/conao3/casync.el/actions/workflows/ci.yml/badge.svg?branch=master" alt="CI"></a> <a href="https://elispore.conao3.com/?q=repo:conao3/casync.el"><img src="https://img.shields.io/static/v1?label=elispore&amp;message=casync.el&amp;color=c96442" alt="Elispore"></a> <a href="LICENSE"><img src="https://img.shields.io/github/license/conao3/casync.el" alt="License"></a> <a href="casync.el"><img src="https://img.shields.io/badge/Emacs-27.1%2B-7F5AB6" alt="Emacs 27.1+"></a> <a href="https://github.com/conao3/casync.el/stargazers"><img src="https://img.shields.io/github/stars/conao3/casync.el?style=flat" alt="GitHub stars"></a></p>
 
-#+html: <p align="center"><a href="#installation">Installation</a> | <a href="#usage">Usage</a> | <a href="#development">Development</a> | <a href="#license">License</a></p>
+#+html: <p align="center"><a href="#quick-start">Quick start</a> | <a href="#before-and-after">Before and after</a> | <a href="#capabilities">Capabilities</a> | <a href="#documentation">Documentation</a> | <a href="#license">License</a></p>
 
 #+html: <h1>casync.el</h1>
 
-Asynchronous programming in Emacs Lisp usually forces a tradeoff between deeply nested process/timer callbacks and =accept-process-output= loops that freeze the UI.  =casync.el= brings Clojure's =core.async= CSP model (channels, parking =casync-go= blocks, =casync-alt!= selection, and =casync-thread= subprocess workers) to Emacs Lisp so concurrent workflows read like sequential code.
+Writing asynchronous Emacs Lisp forces a tradeoff between nested timer and process callbacks or =accept-process-output= loops that freeze the UI. =casync.el= brings Clojure =core.async= CSP channels and coroutines to Emacs 27.1+, pairing buffered channels with parking =casync-go= blocks via =iter2=, =casync-alt!= / =casync-alts!= selection with =casync-timeout=, backpressured process channels, and =casync-thread= subprocess workers.
+
+* Quick start
+
+Requires Emacs 27.1+, =iter2= 2.3+, and =async= 1.9.9+ (both on MELPA). Install =casync.el= from GitHub via =:vc= or =package-vc-install= (not on MELPA). Files using =casync-go=, =casync-go-loop=, or =casync-thread= must enable =lexical-binding: t=.
 
 #+begin_src emacs-lisp
-(let ((ch (casync-chan)))
-  (casync-go
-    (casync->! ch "pong"))
-  (casync-<!! ch))
-;; => "pong"
-#+end_src
+(use-package iter2 :ensure t)
+(use-package async :ensure t)
 
-* Why casync.el
-
-** Before: Manual callback state and timer coordination
-
-Coordinating an asynchronous producer with a timeout in plain Emacs Lisp scatters state, timer cancellation, and double-delivery guards across callbacks:
-
-#+begin_src emacs-lisp
-(let ((done nil)
-      (result nil)
-      (timeout-timer nil))
-  (setq timeout-timer
-        (run-at-time
-         0.05 nil
-         (lambda ()
-           (unless done
-             (setq done t
-                   result :timed-out)))))
-  (run-at-time
-   0.01 nil
-   (lambda ()
-     (unless done
-       (setq done t
-             result :ready)
-       (cancel-timer timeout-timer))))
-  (while (not done)
-    (accept-process-output nil 0.01))
-  result)
-;; => :ready
-#+end_src
-
-** After: Sequential channels and =casync-alt!=
-
-With =casync.el=, producers, consumers, and timeouts compose as ordinary channels without shared mutable flags:
-
-#+begin_src emacs-lisp
-(let ((work (casync-chan)))
-  (casync-go
-    (casync-<! (casync-timeout 10))
-    (casync->! work :ready))
-  (casync-alt!!
-    work ((v) v)
-    (casync-timeout 50) (() :timed-out)))
-;; => :ready
-#+end_src
-
-* Installation
-
-=casync.el= requires Emacs 27.1 or later, =iter2= (2.3+), and =async= (1.9.9+).  Every file that uses =casync-go=, =casync-go-loop=, or =casync-thread= must enable =lexical-binding: t=.
-
-=iter2= is distributed on MELPA, so add MELPA to =package-archives= first:
-
-#+begin_src emacs-lisp
-(add-to-list 'package-archives '("melpa" . "https://melpa.org/packages/") t)
-#+end_src
-
-=casync.el= itself is installed from this repository.  With =package-vc-install= (Emacs 29+):
-
-#+begin_src emacs-lisp
-(package-vc-install "https://github.com/conao3/casync.el")
-#+end_src
-
-With =leaf= (Emacs 29+):
-
-#+begin_src emacs-lisp
-(leaf casync
+(use-package casync
+  :after (iter2 async)
   :vc (:url "https://github.com/conao3/casync.el"))
 #+end_src
 
-With =use-package= (Emacs 30+):
+Create a buffered channel, send from a parking =casync-go= block, and take the result:
 
 #+begin_src emacs-lisp
-(use-package casync
-  :vc (:url "https://github.com/conao3/casync.el" :rev :newest))
-#+end_src
+;;; -*- lexical-binding: t -*-
+(require 'casync)
 
-On Emacs 27 and 28, install =async= and =iter2= with =package-install=, download =casync.el= and run =M-x package-install-file= on it.
-
-* Usage
-
-** Channels, buffers, and =casync-go-loop=
-
-Channels are unbuffered by default (rendezvous) or accept a fixed size or explicit buffer object (=casync-buffer=, =casync-dropping-buffer=, =casync-sliding-buffer=, =casync-promise-buffer=):
-
-#+begin_src emacs-lisp
-(let ((ch (casync-chan 4)))
+(let ((ch (casync-chan 1)))
   (casync-go
-    (dolist (x '(10 20 30))
-      (casync->! ch x))
-    (casync-close! ch))
-  (casync-<!!
-   (casync-go-loop ((acc 0))
-     (let ((v (casync-<! ch)))
-       (if v
-           (casync-recur (+ acc v))
-         acc)))))
-;; => 60
+    (casync->! ch "hello from go block"))
+  (casync-<!! ch))
+;; => "hello from go block"
 #+end_src
 
-** Selection with =casync-alts!= and =casync-alt!=
+* Before and after
 
-=casync-alts!= and =casync-alt!= race multiple take and put operations, supporting =:default= fallbacks and =:priority t= deterministic ordering:
+** Before: manual callback state and timer cancellation
 
 #+begin_src emacs-lisp
-(let ((a (casync-chan 1))
-      (b (casync-chan 1)))
-  (casync-offer! a :from-a)
-  (casync-offer! b :from-b)
-  (casync-<!!
-   (casync-go
-     (casync-alt!
-       :priority t
-       a ((v) (list :first v))
-       b ((v) (list :second v))))))
-;; => (:first :from-a)
+(let ((done nil)
+      (timer nil))
+  (setq timer
+        (run-at-time 2 nil
+                     (lambda ()
+                       (unless done
+                         (setq done t)
+                         (message "timed out")))))
+  (my-fetch-async
+   (lambda (val)
+     (unless done
+       (setq done t)
+       (cancel-timer timer)
+       (message "got %s" val)))))
 #+end_src
 
-A literal vector shares one clause among several operations, and a result may be a plain expression instead of a =(BINDINGS BODY...)= clause:
+** After: =casync-alt!!= with =casync-timeout=
 
 #+begin_src emacs-lisp
-(let ((a (casync-chan))
-      (b (casync-chan 1)))
-  (casync-offer! b :from-b)
+(let* ((res-ch (my-fetch-chan))
+       (t-ch (casync-timeout 2000)))
   (casync-alt!!
-    [a b] ((v port) (list v (eq port b)))
-    (casync-timeout 50) :timed-out))
-;; => (:from-b t)
+   res-ch ([v] (message "got %s" v))
+   t-ch   ([_] (message "timed out"))))
 #+end_src
 
-** Limiting blocking operations
+* Capabilities
 
-Blocking operations accept a limit in seconds and signal =casync-timeout-error= when it expires.  =casync-blocking-timeout= sets the default limit:
+| Area | Highlights |
+|------+------------|
+| Channels and buffers | =casync-chan= with fixed, dropping, sliding, and promise buffers |
+| Parking coroutines | =casync-go=, =casync-go-loop=, =casync-<!=, and =casync->!= via =iter2= |
+| Selection and timeouts | =casync-alt!=, =casync-alt!!=, =casync-alts!=, and =casync-timeout= |
+| Processes and workers | =casync-process-chan= with backpressure and =casync-thread= subprocess workers |
+| Combinators and pipelines | =casync-mix=, fan-out, pub/sub, and concurrent pipelines |
 
-#+begin_src emacs-lisp
-(condition-case nil
-    (casync-<!! (casync-timeout 60000) 0.05)
-  (casync-timeout-error :gave-up))
-;; => :gave-up
-#+end_src
+* Documentation
 
-** Combinators and pipelines
-
-Combinators build concurrent dataflow graphs over channels and close downstream outputs cleanly when inputs finish:
-
-#+begin_src emacs-lisp
-(let ((out (casync-chan 4)))
-  (casync-pipeline
-   2
-   out
-   (lambda (x) (* x x))
-   (casync-filter #'cl-oddp (casync-to-chan! [1 2 3 4 5])))
-  (casync-<!! (casync-into nil out)))
-;; => (1 9 25)
-#+end_src
-
-** External processes and callbacks
-
-=casync-process-chan= runs a command and delivers its output in chunks.  The channel closes after the process exits and its output drains, and closing it early kills the process:
-
-#+begin_src emacs-lisp
-(apply #'concat
-       (casync-<!!
-        (casync-into nil (casync-process-chan
-                          '("sh" "-c" "printf 'line-1\nline-2\n'")))))
-;; => "line-1\nline-2\n"
-#+end_src
-
-The waiting queue holds up to =:max-queue-bytes= (default 1048576, measured
-with =string-bytes= after decoding) and =:max-items= (default 256 chunks).
-Set either limit to a positive integer or =nil= to disable it.  The queue
-excludes one outstanding put and the optional channel =:buffer=.  Passing
-=nil= for both limits allows unbounded growth.
-
-Choose a =:backpressure= policy for a slow consumer.
-
-- =:block= (default) pauses reads so the OS pipe can slow the writer.  It
-  keeps at most one extra filter chunk that did not fit, even if that
-  chunk alone exceeds the byte limit.  Bounded blocking uses POSIX =sh=
-  to redirect both streams into a separate pipe.  Command arguments are
-  passed literally.  The pipe drains even if the child exits while paused.
-- =:drop-oldest= evicts as many waiting chunks as necessary to admit the
-  incoming chunk.  A chunk larger than the byte limit is discarded alone.
-- =:error= stops the process on overflow and passes
-  =(casync-backpressure-error NAME CHUNK-BYTES)= to =casync-error-handler=.
-  Accepted chunks drain before the channel closes.
-
-=casync-callback-chan= turns a callback API into a channel:
-
-#+begin_src emacs-lisp
-(casync-<!!
- (casync-callback-chan
-  (lambda (callback)
-    (run-at-time 0.01 nil callback :fired))))
-;; => :fired
-#+end_src
-
-** Controlling a =casync-mix=
-
-=casync-toggle= mutes, pauses or solos the inputs of a mix:
-
-#+begin_src emacs-lisp
-(let* ((out (casync-chan 4))
-       (mix (casync-mix out))
-       (music (casync-to-chan! '(:music)))
-       (voice (casync-to-chan! '(:voice))))
-  (casync-toggle mix (list (list music :mute t) (list voice)))
-  (casync-<!! out))
-;; => :voice
-#+end_src
-
-** Subprocess workers with =casync-thread=
-
-=casync-thread= runs CPU-bound or blocking Lisp forms in a child =emacs -Q= process via =async.el= and delivers the result on a channel:
-
-#+begin_src emacs-lisp
-(let ((factor 7))
-  (casync-<!!
-   (casync-thread
-     (* factor 6))))
-;; => 42
-#+end_src
-
-* API Reference
-
-** Core channels, go blocks, and selection
-
-| =clojure.core.async= | =casync.el= | Notes |
-|----------------------+-------------+-------|
-| =chan= | =casync-chan= | Unbuffered, positive capacity, or buffer object |
-| (predicate) | =casync-channel-p= | Return non-nil for channel objects |
-| =promise-chan= | =casync-promise-chan= | Latch first value for all future takes |
-| =timeout= | =casync-timeout= | New channel for every call; =close!= cancels only that timeout |
-| =go= | =casync-go= | =iter2=-backed lightweight coroutine |
-| =go-loop= | =casync-go-loop= | Loop binding macro paired with =casync-recur= |
-| =recur= | =casync-recur= | Arity-checked tail jump inside =casync-go-loop= |
-| =thread= | =casync-thread= | Child Emacs worker via =async-start= |
-| =<!= | =casync-<!= | Parking take inside =casync-go= |
-| =>!= | =casync->!= | Parking put inside =casync-go= |
-| =<!!= | =casync-<!!= | Blocking take driving the pump (=(casync-<!! ch &optional timeout)=) |
-| =>!!= | =casync->!!= | Blocking put driving the pump (=(casync->!! ch val &optional timeout)=) |
-| =put!= | =casync-put!= | Callback put (=(casync-put! ch val &optional fn on-caller)=) |
-| =take!= | =casync-take!= | Callback take (=(casync-take! ch fn &optional on-caller)=) |
-| =close!= | =casync-close!= | Close channel; drain buffered and parked puts first |
-| =offer!= | =casync-offer!= | Non-blocking immediate put |
-| =poll!= | =casync-poll!= | Non-blocking immediate take |
-| =alts!= | =casync-alts!= | Parking multi-port selection (=:default=, =:priority=) |
-| =alt!= | =casync-alt!= | Clause macro over =casync-alts!=, with =[op ...]= vectors |
-| =alts!!= | =casync-alts!!= | Blocking multi-port selection (also =:timeout=) |
-| =alt!!= | =casync-alt!!= | Clause macro over =casync-alts!!= (also =:timeout=) |
-| (process) | =casync-process-chan= | Output of an external command |
-| (callback) | =casync-callback-chan= | First value passed to a callback |
-| (event source) | =casync-external-begin= | Register an event source the pump must await |
-| (event source) | =casync-external-end= | Release a registered event source |
-
-** Buffers and buffer protocol
-
-| =clojure.core.async= | =casync.el= | Notes |
-|----------------------+-------------+-------|
-| =buffer= | =casync-buffer= | Fixed-capacity O(1) FIFO buffer |
-| =dropping-buffer= | =casync-dropping-buffer= | Drop incoming items when full |
-| =sliding-buffer= | =casync-sliding-buffer= | Evict oldest item when full |
-| (promise buffer) | =casync-promise-buffer= | Underlying buffer for =casync-promise-chan= |
-| (predicate) | =casync-buffer-p= | Return non-nil for casync buffer objects |
-| =unblocking-buffer?= | =casync-unblocking-buffer-p= | Non-nil for dropping, sliding, and promise buffers |
-| =count= | =casync-buffer-count= | Number of items currently buffered |
-| =full?= | =casync-buffer-full-p= | Non-nil when a fixed buffer is at capacity |
-| =add!*= | =casync-buffer-add!= | Enqueue an item into a buffer |
-| =remove!= | =casync-buffer-remove!= | Dequeue the next item from a buffer |
-| =close-buf!= | =casync-buffer-close!= | Notify buffer of channel close |
-
-** Combinators, broadcast, pub/sub, and pipelines
-
-| =clojure.core.async= | =casync.el= | Notes |
-|----------------------+-------------+-------|
-| =onto-chan!= | =casync-onto-chan!= | Feed any sequence (list or vector) onto a channel |
-| =to-chan!= | =casync-to-chan!= | Create a channel populated from a sequence |
-| =pipe= | =casync-pipe= | Forward values from one channel to another |
-| =reduce= | =casync-reduce= | Async fold supporting early exit via =casync-reduced= |
-| =reduced= | =casync-reduced= | Wrap early-termination value for =casync-reduce= |
-| =reduced?= | =casync-reduced-p= | Predicate for =casync-reduced= wrappers |
-| =into= | =casync-into= | Collect channel items into a list or vector in O(N) |
-| =take= | =casync-take= | Take up to N items from a channel |
-| =merge= | =casync-merge= | Fan-in multiple source channels |
-| =split= | =casync-split= | Demultiplex channel into =(TRUE-CH FALSE-CH)= |
-| =unique= | =casync-unique= | Suppress consecutive duplicate values (=equal=) |
-| =keep= | =casync-keep= | Map function over channel, emitting non-nil results |
-| =filter<= / =filter>= | =casync-filter= | Emit input values satisfying predicate |
-| =partition= | =casync-partition= | Emit lists of N items (plus trailing partial batch) |
-| =partition-by= | =casync-partition-by= | Group consecutive runs with equal key results |
-| =mult= | =casync-mult= | Broadcast source channel to all taps concurrently |
-| =tap= | =casync-tap= | Subscribe a tap channel to a =casync-mult= |
-| =untap= | =casync-untap= | Remove a tap channel from a =casync-mult= |
-| =untap-all= | =casync-untap-all= | Remove all taps from a =casync-mult= |
-| =mix= | =casync-mix= | Dynamic fan-in controller for an output channel |
-| =admix= | =casync-admix= | Add an input channel to a =casync-mix= |
-| =unmix= | =casync-unmix= | Remove an input channel from a =casync-mix= |
-| =unmix-all= | =casync-unmix-all= | Remove all inputs from a =casync-mix= |
-| =toggle= | =casync-toggle= | Set =:mute=, =:pause= and =:solo= of mix inputs |
-| =solo-mode= | =casync-solo-mode= | Treat other inputs as =:mute= or =:pause= while one is soloed |
-| =pub= | =casync-pub= | Topic publisher (=(casync-pub ch topic-fn &optional buf-fn)=) |
-| =sub= | =casync-sub= | Subscribe a channel to a topic on a =casync-pub= |
-| =unsub= | =casync-unsub= | Unsubscribe a channel from a topic |
-| =unsub-all= | =casync-unsub-all= | Unsubscribe all channels (for a topic or all topics) |
-| =pipeline-async= | =casync-pipeline-async= | Bounded-concurrency ordered async pipeline |
-| =pipeline= | =casync-pipeline= | Ordered mapping pipeline that skips nil results |
-| =pipeline-blocking= | =casync-pipeline-blocking= | =casync-pipeline= calling =f= in child Emacs processes |
-
-* Customize
-
-- =casync-error-handler= (default: =casync--default-error-handler=) :: Function of one argument called when an unhandled error escapes a go block, scheduler callback, combinator callback, or =casync-thread= worker.  The default handler reports through =display-warning=.  Handler errors are isolated and reported via =display-warning=.
-- =casync-blocking-timeout= (default: =nil=) :: Default limit in seconds for blocking operations.  When it expires, the operation is withdrawn and =casync-timeout-error= is signaled.  =nil= waits as long as a timer, a process or a registered event source remains.
-
-* Differences from clojure.core.async
-
-- *Pending queue limit* :: Each channel allows up to 1024 parked puts and 1024 parked takes, signaling an error when exceeded.
-- *Callback scheduling (=on-caller=)* :: As in =core.async=, =casync-take!= and =casync-put!= call an immediately available callback synchronously.  Pass =nil= for =on-caller= to run it on the cooperative scheduler, for example in callbacks that recurse.  In =casync-put!=, =fn= is optional and defaults to =ignore=.
-- *=nil= sentinel and =casync-go= return* :: =nil= cannot be placed on a channel and represents channel closure on take.  When a =casync-go= body evaluates to =nil=, its result channel closes without emitting a value.
-- *=casync-go= transformation limits* :: Because =casync-go= compiles through =iter2=, parking operations (=casync-<!=, =casync->!=, =casync-alts!=, =casync-alt!=) cannot appear inside nested =lambda= forms (unless inside an inner =casync-go=) or inside =unwind-protect= cleanup forms.  =casync-recur= uses =throw=, so intermediate =unwind-protect= cleanups run on each loop step.
-- *Blocking pump* :: =casync-<!!=, =casync->!!=, =casync-alts!!=, and =casync-alt!!= are invalid inside go blocks and scheduler callbacks.  The pump advances pending scheduler thunks, active Emacs timers, and live subprocesses via =accept-process-output=, signaling a deadlock error only when no runnable work, timers, running processes, or registered event sources remain.  Any live process, such as a shell or a language server, therefore suspends deadlock detection; set a timeout to bound the wait.
-- *Nested blocking* :: A timer, process filter or sentinel that fires during a blocking operation may block as well.  The outer operation returns only after the inner one finishes, so an inner operation must not wait for code that follows the outer one.
-- *Cooperative batching* :: Background drains execute up to an 8 ms budget per batch and reschedule via a 1 ms timer so Emacs command dispatch and redisplay remain responsive.
-- *Promise buffer removal* :: =casync-buffer-remove!= on =casync-promise-buffer= (and takes on =casync-promise-chan=) retains the fulfilled value permanently, even after =casync-close!=.
-- *Combinator error and close propagation* :: Combinators stop reading from upstream when their downstream output channel closes.  If a user-supplied predicate, mapper, or topic function signals an error, the combinator closes its output channel(s) and routes the error to =casync-error-handler=.
-- *=casync-thread= subprocess isolation* :: =casync-thread= spawns =emacs -Q -batch= through =async-start= with password prompts and exit queries disabled.  Captured lexical bindings must have a readable printed representation, and libraries must be loaded with =require= inside the body.  The child uses the parent =load-path=.  =casync-pipeline-blocking= starts one such process per value, so its function and values follow the same rules.
-- *Object printing* :: Channels are circular while operations are parked.  Print them with =cl-prin1= or =cl-prin1-to-string=, which show a short summary, instead of =prin1= or =%S=.
-
-* Development
-
-=nix develop= provides Emacs, [[https://github.com/conao3/keg.el][Keg]], [[https://github.com/conao3/rust-elsmith][elsmith]] and =jq=.  Run the full lint and test suite:
-
-#+begin_src shell
-make lint   # package-lint, byte-compile, and checkdoc
-make test   # Cort and ERT suites against both casync.el and casync.elc
-make version-check  # uses of functions newer than Emacs 27.1
-make check  # lint + test + version-check
-#+end_src
+- [[file:docs/reference.org][docs/reference.org]]: Combinators, pipelines, external processes with backpressure, =casync-mix=, =casync-thread=, full API reference, customization, and differences from =clojure.core.async=.
 
 * License
 
-Copyright (C) 2024-2026 Naoya Yamashita
-
-Author: Naoya Yamashita <conao3@gmail.com>
-
-This program is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version.
+Licensed under the GNU General Public License v3.0. See [[file:LICENSE][LICENSE]] for details.
