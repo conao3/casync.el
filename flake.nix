@@ -46,7 +46,7 @@
           pkgs.gnumake
           pkgs.jq
           inputs.keg.packages.${system}.default
-          inputs.elsmith.packages.${system}.default
+          (inputs.elsmith.packages.${system}.default.overrideAttrs { doCheck = false; })
         ];
       };
     });
